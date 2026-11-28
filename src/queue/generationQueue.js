@@ -197,6 +197,22 @@ class GenerationQueue {
     async recoverPendingJobs() {
         try {
             const jobsCol = getJobsCollection();
+
+            // Mark any zombie jobs left in 'processing' status from a prior crash/restart as failed
+            const zombieProcessing = await jobsCol.updateMany(
+                { status: 'processing' },
+                {
+                    $set: {
+                        status: 'failed',
+                        error: 'Process restarted while job was in processing',
+                        updatedAt: new Date(),
+                    }
+                }
+            );
+            if (zombieProcessing.modifiedCount > 0) {
+                logger.warn(`[Queue] Marked ${zombieProcessing.modifiedCount} zombie processing job(s) as failed on startup.`);
+            }
+
             const unfinishedJobs = await jobsCol
                 .find({ status: { $in: ['pending', 'retrying'] } })
                 .sort({ createdAt: 1 })
