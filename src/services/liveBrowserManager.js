@@ -704,6 +704,10 @@ class LiveBrowserManager {
             if (bodyText.includes('wrong password') || bodyText.includes("couldn't find your google account") || bodyText.includes('couldn’t find your google account')) {
                 return 'Google rejected the email or password. Check credentials and retry or type directly in the live browser.';
             }
+
+            if (bodyText.includes('this browser or app may not be secure')) {
+                return 'Google flagged the browser check. Try restarting the live browser or installing rebrowser-playwright on VPS.';
+            }
         } catch {
             // ignore
         }
@@ -807,7 +811,7 @@ class LiveBrowserManager {
 
             if (page.url().includes('/project/') || user) {
                 this.automationState = 'authenticated';
-                this._addLog(`Flow project ready! Saved ${cookieCount} cookies. Click "Save & Verify Session" to finish.`, 'success');
+                this._addLog('Flow project ready! Click "Save & Verify Session" to finish.', 'success');
             } else {
                 this.automationState = 'running';
                 this._addLog(`Flow page at ${page.url()}. Verify studio is ready, then click "Save & Verify Session".`);
@@ -887,8 +891,9 @@ class LiveBrowserManager {
                 }
             }
 
-            // Enter Email if email field is visible
-            const emailInput = page.locator('input[type="email"], input#identifierId').first();
+            // Enter Email if email field is visible (GlifWebSignIn hydrates asynchronously)
+            const emailInput = page.locator('input[type="email"], input#identifierId, input[name="identifier"]').first();
+            await emailInput.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
             if ((await emailInput.count()) > 0 && (await emailInput.isVisible().catch(() => false))) {
                 if (!cleanEmail) {
                     this.automationState = 'waiting_for_user';
@@ -979,9 +984,9 @@ class LiveBrowserManager {
             throw new Error('No active live browser session to save.');
         }
 
-        this._addLog('Exporting cookies & storageState from live browser...');
-        const cookieCount = await this._exportProfileState();
-        this._addLog(`Saved ${cookieCount} cookies. Closing live browser & releasing profile lock...`);
+        this._addLog('Saving browser session profile...');
+        await this._exportProfileState();
+        this._addLog('Session profile saved. Closing live browser & releasing profile lock...');
 
         await this.stop({ skipExport: true });
 
