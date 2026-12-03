@@ -891,21 +891,33 @@ class LiveBrowserManager {
                 }
             }
 
-            // Enter Email if email field is visible (GlifWebSignIn hydrates asynchronously)
-            const emailInput = page.locator('input[type="email"], input#identifierId, input[name="identifier"]').first();
-            await emailInput.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
-            if ((await emailInput.count()) > 0 && (await emailInput.isVisible().catch(() => false))) {
-                if (!cleanEmail) {
-                    this.automationState = 'waiting_for_user';
-                    this._addLog('Google Sign-In is waiting for Email. Enter email above or type directly in the live browser.', 'warn');
-                    return await this._getStatusPayload(false);
+            // Check if we are already on the password page before waiting on email
+            const emailSelector = 'input#identifierId:visible, input[name="identifier"]:visible, input[type="email"]:visible';
+            const passwordSelector = 'input[name="Passwd"]:visible, input[type="password"]:not([name="hiddenPassword"]):visible';
+
+            const initialPasswordVisible = await page.locator(passwordSelector).first().isVisible().catch(() => false);
+
+            if (!initialPasswordVisible) {
+                const emailInput = page.locator(emailSelector).first();
+                await emailInput.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
+                if ((await emailInput.count()) > 0 && (await emailInput.isVisible().catch(() => false))) {
+                    if (!cleanEmail) {
+                        this.automationState = 'waiting_for_user';
+                        this._addLog('Google Sign-In is waiting for Email.', 'warn');
+                        return await this._getStatusPayload(false);
+                    }
+                    this._addLog(`Entering Google email: ${cleanEmail}...`);
+                    await emailInput.click().catch(() => {});
+                    await emailInput.fill(cleanEmail);
+                    await page.waitForTimeout(300);
+                    const nextBtn = page.locator('#identifierNext button, #identifierNext, button:has-text("Next")').first();
+                    if ((await nextBtn.count()) > 0) {
+                        await nextBtn.click().catch(() => emailInput.press('Enter'));
+                    } else {
+                        await emailInput.press('Enter').catch(() => {});
+                    }
+                    await page.waitForTimeout(2500);
                 }
-                this._addLog(`Entering Google email: ${cleanEmail}...`);
-                await emailInput.click().catch(() => {});
-                await emailInput.fill(cleanEmail);
-                await page.waitForTimeout(400);
-                await page.click('#identifierNext, button:has-text("Next")').catch(() => {});
-                await page.waitForTimeout(3000);
             }
 
             if (this.abortRequested) throw new Error('Automation paused by admin');
@@ -917,21 +929,31 @@ class LiveBrowserManager {
                 return await this._getStatusPayload(false);
             }
 
-            // Wait briefly for password input
-            const passwordInput = page.locator('input[type="password"], input[name="Passwd"]').first();
-            await passwordInput.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+            // Wait for the visible Google password input (explicitly ignoring hiddenPassword decoy)
+            const passwordInput = page.locator(passwordSelector).first();
+            await passwordInput.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
 
             if ((await passwordInput.count()) > 0 && (await passwordInput.isVisible().catch(() => false))) {
                 if (!cleanPassword) {
                     this.automationState = 'waiting_for_user';
-                    this._addLog('Google Sign-In is waiting for Password. Enter password above or type directly in the live browser.', 'warn');
+                    this._addLog('Google Sign-In is waiting for Password.', 'warn');
                     return await this._getStatusPayload(false);
                 }
                 this._addLog('Entering password & submitting...');
                 await passwordInput.click().catch(() => {});
+                await passwordInput.fill('');
                 await passwordInput.fill(cleanPassword);
-                await page.waitForTimeout(400);
-                await page.click('#passwordNext, button:has-text("Next")').catch(() => {});
+                const filledVal = await passwordInput.inputValue().catch(() => '');
+                if (!filledVal) {
+                    await page.keyboard.type(cleanPassword, { delay: 25 });
+                }
+                await page.waitForTimeout(350);
+                const pwdNextBtn = page.locator('#passwordNext button, #passwordNext, button:has-text("Next")').first();
+                if ((await pwdNextBtn.count()) > 0 && (await pwdNextBtn.isVisible().catch(() => false))) {
+                    await pwdNextBtn.click().catch(() => passwordInput.press('Enter'));
+                } else {
+                    await passwordInput.press('Enter').catch(() => {});
+                }
                 await page.waitForTimeout(4000);
             }
 
