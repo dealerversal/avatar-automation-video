@@ -985,7 +985,7 @@ class LiveBrowserManager {
         }
 
         this._addLog('Saving browser session profile...');
-        await this._exportProfileState();
+        const cookieCount = await this._exportProfileState();
         this._addLog('Session profile saved. Closing live browser & releasing profile lock...');
 
         await this.stop({ skipExport: true });
