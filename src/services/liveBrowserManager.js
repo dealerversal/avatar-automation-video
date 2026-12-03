@@ -1,10 +1,23 @@
 // src/services/liveBrowserManager.js
-import { chromium } from 'playwright';
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
+
+async function getChromium() {
+    // Prefer stealth-patched Playwright if installed on VPS, otherwise standard playwright
+    for (const pkg of ['patchright', 'rebrowser-playwright', 'playwright']) {
+        try {
+            const mod = await import(pkg);
+            if (mod?.chromium) return mod.chromium;
+        } catch {
+            // try next
+        }
+    }
+    const pw = await import('playwright');
+    return pw.chromium;
+}
 
 const GOOGLE_FX_URL = 'https://flow.google.com/';
 const GOOGLE_SIGNIN_URL = 'https://accounts.google.com/signin/v2/identifier?continue=' + encodeURIComponent(GOOGLE_FX_URL);
@@ -177,6 +190,44 @@ class LiveBrowserManager {
         }
     }
 
+    async _applyCleanUserAgent(cdp) {
+        try {
+            const { userAgent, product } = await cdp.send('Browser.getVersion');
+            const cleanUA = (userAgent || '').replace(/HeadlessChrome\//g, 'Chrome/');
+            const major = (product?.match(/\/(\d+)\./) || cleanUA.match(/Chrome\/(\d+)\./) || [])[1] || '134';
+            const isLinux = process.platform === 'linux';
+            const isMac = process.platform === 'darwin';
+            const arch = process.arch === 'arm64' ? 'arm' : 'x86';
+
+            await cdp.send('Emulation.setUserAgentOverride', {
+                userAgent: cleanUA,
+                acceptLanguage: 'en-US,en',
+                platform: isLinux ? 'Linux x86_64' : isMac ? 'MacIntel' : 'Win32',
+                userAgentMetadata: {
+                    brands: [
+                        { brand: 'Google Chrome', version: major },
+                        { brand: 'Chromium', version: major },
+                        { brand: 'Not(A:Brand', version: '24' },
+                    ],
+                    fullVersionList: [
+                        { brand: 'Google Chrome', version: `${major}.0.0.0` },
+                        { brand: 'Chromium', version: `${major}.0.0.0` },
+                        { brand: 'Not(A:Brand', version: '24.0.0.0' },
+                    ],
+                    platform: isLinux ? 'Linux' : isMac ? 'macOS' : 'Windows',
+                    platformVersion: isLinux ? '6.5.0' : isMac ? '14.0.0' : '15.0.0',
+                    architecture: arch,
+                    model: '',
+                    mobile: false,
+                    bitness: '64',
+                    wow64: false,
+                },
+            });
+        } catch (err) {
+            logger.warn(`[LiveBrowser] Could not apply clean UA override: ${err.message}`);
+        }
+    }
+
     async _attachScreencast(page) {
         if (!page || page.isClosed()) return;
 
@@ -196,6 +247,8 @@ class LiveBrowserManager {
         try {
             const cdp = await this.context.newCDPSession(page);
             this.cdpSession = cdp;
+
+            await this._applyCleanUserAgent(cdp);
 
             cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
                 cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
@@ -328,24 +381,24 @@ class LiveBrowserManager {
             }
             cleanStaleLocks(profileDir);
 
+            const chromium = await getChromium();
+            const isHeadless = process.env.LIVE_BROWSER_HEADLESS === 'false' ? false : config.browser.headless;
+
             const launchOptions = {
-                headless: config.browser.headless,
+                headless: isHeadless,
                 viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
                 ignoreDefaultArgs: ['--enable-automation'],
                 args: [
-                    ...(config.browser.headless ? ['--headless=new'] : []),
                     '--no-sandbox',
                     '--disable-setuid-sandbox',
                     '--disable-blink-features=AutomationControlled',
-                    '--disable-gpu',
                     '--disable-dev-shm-usage',
                     '--no-first-run',
                     '--no-default-browser-check',
                     '--password-store=basic',
+                    '--lang=en-US',
                     `--window-size=${VIEWPORT_WIDTH},${VIEWPORT_HEIGHT}`,
                 ],
-                userAgent:
-                    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
             };
 
             if (proxy && proxy.server) {
@@ -360,13 +413,20 @@ class LiveBrowserManager {
                 this.activeProxyServer = null;
             }
 
-            try {
-                this.context = await chromium.launchPersistentContext(profileDir, {
-                    ...launchOptions,
-                    channel: 'chrome',
-                });
-            } catch {
-                this.context = await chromium.launchPersistentContext(profileDir, launchOptions);
+            // Launch real Chrome or full Chromium (avoiding chromium-headless-shell which Google blocks)
+            let launched = false;
+            for (const ch of ['chrome', 'chromium', null]) {
+                try {
+                    const opts = ch ? { ...launchOptions, channel: ch } : launchOptions;
+                    this.context = await chromium.launchPersistentContext(profileDir, opts);
+                    launched = true;
+                    break;
+                } catch {
+                    // try next channel
+                }
+            }
+            if (!launched || !this.context) {
+                throw new Error('Could not launch Chrome or Chromium browser context.');
             }
 
             // Inject existing cookies.json / storageState.json if present
@@ -391,14 +451,6 @@ class LiveBrowserManager {
                     // ignore
                 }
             }
-
-            // Stealth overrides to prevent Google bot detection
-            await this.context.addInitScript(() => {
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                window.navigator.chrome = { runtime: {} };
-                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-                Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-            });
 
             this.pages = this.context.pages();
             for (const p of this.pages) {
