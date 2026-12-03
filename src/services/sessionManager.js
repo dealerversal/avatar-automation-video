@@ -5,6 +5,7 @@ import path from 'path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
+import { closeLiveBrowser } from './liveBrowserManager.js';
 
 const GOOGLE_FX_URL = 'https://flow.google.com/';
 
@@ -140,6 +141,7 @@ export class SessionManager {
 
         logger.info(`[SessionManager] Running live auth verification for profile at: ${profileDir}`);
 
+        await closeLiveBrowser();
         await closeSharedContext();
 
         let context = null;
@@ -307,6 +309,9 @@ export class SessionManager {
             throw new Error('Please provide either cookies/storageState OR Google Email & Password.');
         }
 
+        await closeLiveBrowser();
+        await closeSharedContext();
+
         let context = null;
         try {
             context = await chromium.launchPersistentContext(profileDir, {
@@ -394,6 +399,7 @@ export class SessionManager {
         try {
             writeFileSync(tempZipPath, zipBuffer);
 
+            await closeLiveBrowser();
             await closeSharedContext();
 
             if (existsSync(profileDir)) {
@@ -481,6 +487,7 @@ export class SessionManager {
             try { rmSync(statusCacheFile, { force: true }); } catch (e) { }
         }
 
+        await closeLiveBrowser();
         await closeSharedContext();
 
         if (existsSync(profileDir)) {

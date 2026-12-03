@@ -51,8 +51,9 @@ function isPortFree(port) {
 
 /**
  * Copies base project files to an isolated instance directory.
+ * Safe to re-run on existing instances (preserves .env, browser-profile, downloads, logs, node_modules).
  */
-function cloneProjectForInstance(instanceDir) {
+export function syncProjectToInstance(instanceDir) {
     if (!fs.existsSync(instanceDir)) {
         fs.mkdirSync(instanceDir, { recursive: true });
     }
@@ -65,7 +66,7 @@ function cloneProjectForInstance(instanceDir) {
         const destPath = path.join(instanceDir, item);
         if (fs.existsSync(srcPath)) {
             if (fs.lstatSync(srcPath).isDirectory()) {
-                fs.cpSync(srcPath, destPath, { recursive: true });
+                fs.cpSync(srcPath, destPath, { recursive: true, force: true });
             } else {
                 fs.copyFileSync(srcPath, destPath);
             }
@@ -82,6 +83,10 @@ function cloneProjectForInstance(instanceDir) {
             logger.warn(`[InstanceManager] Symlink node_modules fallback: ${symErr.message}`);
         }
     }
+}
+
+function cloneProjectForInstance(instanceDir) {
+    syncProjectToInstance(instanceDir);
 }
 
 /**
@@ -267,6 +272,7 @@ export async function startInstance(instanceId) {
     }
 
     const instanceDir = inst.projectDir || path.join(INSTANCES_ROOT_DIR, cleanInstanceId);
+    syncProjectToInstance(instanceDir);
     const serverScript = path.join(instanceDir, 'src', 'server.js');
     const processName = `avatar-inst-${cleanInstanceId}`;
 
@@ -301,6 +307,14 @@ export async function startInstance(instanceId) {
  */
 export async function restartInstance(instanceId) {
     const cleanInstanceId = instanceId.toLowerCase().trim();
+    const col = getAvatarInstancesCollection();
+    const inst = await col.findOne({ instanceId: cleanInstanceId });
+    if (inst) {
+        const instanceDir = inst.projectDir || path.join(INSTANCES_ROOT_DIR, cleanInstanceId);
+        if (fs.existsSync(instanceDir)) {
+            syncProjectToInstance(instanceDir);
+        }
+    }
     const processName = `avatar-inst-${cleanInstanceId}`;
     const result = await runPm2(`restart ${processName}`);
 
@@ -309,12 +323,51 @@ export async function restartInstance(instanceId) {
         return await startInstance(cleanInstanceId);
     }
 
-    const col = getAvatarInstancesCollection();
     await col.updateOne(
         { instanceId: cleanInstanceId },
         { $set: { status: 'running', updatedAt: new Date() } }
     );
     return { success: true, status: 'running' };
+}
+
+/**
+ * Syncs latest src/public files into an existing instance workspace and restarts its PM2 process.
+ */
+export async function syncInstance(instanceId) {
+    const cleanInstanceId = instanceId.toLowerCase().trim();
+    const col = getAvatarInstancesCollection();
+    const inst = await col.findOne({ instanceId: cleanInstanceId });
+    if (!inst) {
+        throw new Error(`Instance "${cleanInstanceId}" not found.`);
+    }
+    const instanceDir = inst.projectDir || path.join(INSTANCES_ROOT_DIR, cleanInstanceId);
+    syncProjectToInstance(instanceDir);
+    return await restartInstance(cleanInstanceId);
+}
+
+/**
+ * Syncs latest src/public files into all existing instance directories under INSTANCES_ROOT_DIR.
+ */
+export async function syncAllInstances({ restart = false } = {}) {
+    const synced = [];
+    if (!fs.existsSync(INSTANCES_ROOT_DIR)) {
+        return { synced };
+    }
+    const entries = fs.readdirSync(INSTANCES_ROOT_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = path.join(INSTANCES_ROOT_DIR, entry.name);
+        try {
+            syncProjectToInstance(dirPath);
+            if (restart) {
+                await restartInstance(entry.name).catch(() => {});
+            }
+            synced.push(entry.name);
+        } catch (err) {
+            logger.warn(`[InstanceManager] Failed syncing ${entry.name}: ${err.message}`);
+        }
+    }
+    return { synced };
 }
 
 /**
@@ -377,6 +430,7 @@ export async function handleInstanceAction(instanceId, action) {
     if (action === 'start') return await startInstance(instanceId);
     if (action === 'stop') return await stopInstance(instanceId);
     if (action === 'restart') return await restartInstance(instanceId);
+    if (action === 'sync') return await syncInstance(instanceId);
     if (action === 'delete') return await deleteInstance(instanceId);
     throw new Error(`Unknown action: ${action}`);
 }

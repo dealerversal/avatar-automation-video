@@ -11,6 +11,7 @@ import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { uploadToR2 } from '../services/r2Service.js';
 import { getJobsCollection } from '../db.js';
+import { closeLiveBrowser } from '../services/liveBrowserManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GOOGLE_FX_URL = 'https://flow.google.com/';
@@ -161,6 +162,7 @@ export class GoogleFxFlowTool extends BaseTool {
 
         isInitializing = true;
         try {
+            await closeLiveBrowser();
             const profileDir = config.browser.profileDir;
             if (!existsSync(profileDir)) {
                 mkdirSync(profileDir, { recursive: true });

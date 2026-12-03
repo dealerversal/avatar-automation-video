@@ -42,7 +42,9 @@ app.use((req, _res, next) => {
 
 // Middleware: Request logger
 app.use((req, _res, next) => {
-    logger.info(`[Server:${config.instanceId}] ${req.method} ${req.path} [${req.requestId}]`);
+    if (!req.path.startsWith('/api/session/live/input')) {
+        logger.info(`[Server:${config.instanceId}] ${req.method} ${req.path} [${req.requestId}]`);
+    }
     next();
 });
 
@@ -50,6 +52,7 @@ app.use((req, _res, next) => {
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
+    skip: (req) => req.path.startsWith('/session/live'),
     message: { success: false, error: 'Too many requests, please try again later.' },
     standardHeaders: true,
     legacyHeaders: false,

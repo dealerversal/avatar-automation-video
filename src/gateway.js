@@ -11,6 +11,7 @@ import {
     handleInstanceAction,
     checkInstanceStatus,
     getNextAvailablePort,
+    syncAllInstances,
 } from './manager/instanceManager.js';
 import { authenticateAuth } from './middlewares/superAdminAuth.js';
 
@@ -118,6 +119,16 @@ managerRouter.post('/action', async (req, res) => {
     }
 });
 
+managerRouter.post('/sync-all', async (req, res) => {
+    try {
+        const restart = Boolean(req.body?.restart);
+        const result = await syncAllInstances({ restart });
+        res.json({ success: true, ...result });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 app.use('/api/manager', managerRouter);
 
 // ── Dynamic Reverse Proxy ────────────────────────────────────────────────────
@@ -166,6 +177,7 @@ app.use(async (req, res, next) => {
  * Native HTTP streaming reverse proxy.
  */
 function proxyRequest(req, res, targetPort, targetPath) {
+    const isStream = targetPath.includes('/api/session/live/stream');
     const options = {
         hostname: '127.0.0.1',
         port: targetPort,
@@ -178,7 +190,7 @@ function proxyRequest(req, res, targetPort, targetPath) {
             'x-forwarded-for': req.headers['x-forwarded-for'] || req.socket.remoteAddress,
             'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'https',
         },
-        timeout: 300000, // 5 min timeout for video generation
+        timeout: isStream ? 0 : 300000, // 0 for SSE live browser stream, 5 min for video gen
     };
 
     const proxyReq = http.request(options, (proxyRes) => {
@@ -220,6 +232,13 @@ async function startGateway() {
             }
         }
         logger.info(`[Gateway] Loaded ${instancePortCache.size} avatar instances into cache.`);
+
+        // Sync latest src/public files to existing instance dirs without disrupting active jobs
+        syncAllInstances({ restart: false }).then(({ synced }) => {
+            if (synced.length > 0) {
+                logger.info(`[Gateway] Synced latest src/public files to ${synced.length} instance workspaces.`);
+            }
+        }).catch(() => {});
 
         const server = http.createServer(app);
 
