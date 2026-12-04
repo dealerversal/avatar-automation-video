@@ -1,8 +1,11 @@
 // src/utils/browserEngine.js
-import { existsSync, mkdirSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, rmSync, readFileSync } from 'fs';
 import { execSync, spawn } from 'child_process';
+import { createRequire } from 'module';
 import path from 'path';
 import { logger } from './logger.js';
+
+const require = createRequire(import.meta.url);
 
 const LOCK_FILES = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile', 'DevToolsActivePort'];
 
@@ -42,12 +45,33 @@ export function normalizeCookie(cookie) {
     return clean;
 }
 
+function isPackageNodeCompatible(pkg) {
+    try {
+        const pkgJsonPath = require.resolve(`${pkg}/package.json`);
+        const pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+        const reqNode = pkgJson?.engines?.node || '';
+        const match = reqNode.match(/>=\s*(\d+)/);
+        if (match) {
+            const minMajor = parseInt(match[1], 10);
+            const curMajor = parseInt(process.versions.node.split('.')[0], 10);
+            if (curMajor < minMajor) {
+                logger.warn(`[BrowserEngine] Skipping ${pkg}: requires Node >=${minMajor}, running ${process.versions.node}`);
+                return false;
+            }
+        }
+    } catch {
+        // package not installed or resolvable
+    }
+    return true;
+}
+
 /**
  * Load available Playwright-compatible Chromium engines in stealth priority order.
  */
 export async function getBrowserEngines() {
     const engines = [];
     for (const pkg of ['patchright', 'rebrowser-playwright', 'playwright']) {
+        if (!isPackageNodeCompatible(pkg)) continue;
         try {
             const mod = await import(pkg);
             if (mod?.chromium) {
@@ -116,6 +140,9 @@ export async function startVirtualDisplay(width = 1280, height = 800) {
 
         const ready = await waitForXSocket(num, proc);
         if (ready) {
+            const onExit = () => stopVirtualDisplay(proc);
+            proc._exitCleanup = onExit;
+            process.once('exit', onExit);
             logger.info(`[BrowserEngine] Started Xvfb virtual display on ${display} (${width}x${height})`);
             return { display, xvfbProc: proc };
         }
@@ -135,6 +162,10 @@ export async function startVirtualDisplay(width = 1280, height = 800) {
  */
 export function stopVirtualDisplay(xvfbProc) {
     if (!xvfbProc) return;
+    if (xvfbProc._exitCleanup) {
+        process.removeListener('exit', xvfbProc._exitCleanup);
+        xvfbProc._exitCleanup = null;
+    }
     try {
         if (xvfbProc.exitCode === null) {
             xvfbProc.kill('SIGTERM');

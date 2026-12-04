@@ -195,7 +195,7 @@ export async function createOrProvisionInstance({
     await runPm2(`delete ${processName} || true`);
 
     // Start PM2 pointing to the instance's isolated workspace
-    const startCmd = `start "${serverScript}" --name "${processName}" --cwd "${instanceDir}" --time --max-memory-restart 600M`;
+    const startCmd = `start "${serverScript}" --name "${processName}" --cwd "${instanceDir}" --interpreter "${process.execPath}" --time --max-memory-restart 600M`;
     const pm2Result = await runPm2(startCmd, envObj);
     await runPm2('save');
 
@@ -291,7 +291,7 @@ export async function startInstance(instanceId) {
     };
 
     await runPm2(`delete ${processName} || true`);
-    const startCmd = `start "${serverScript}" --name "${processName}" --cwd "${instanceDir}" --time --max-memory-restart 600M`;
+    const startCmd = `start "${serverScript}" --name "${processName}" --cwd "${instanceDir}" --interpreter "${process.execPath}" --time --max-memory-restart 600M`;
     await runPm2(startCmd, envObj);
     await runPm2('save');
 
