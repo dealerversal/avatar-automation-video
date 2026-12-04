@@ -109,6 +109,7 @@ export async function startVirtualDisplay(width = 1280, height = 800) {
                 stdio: 'ignore',
                 detached: false,
             });
+            proc.on('error', () => {});
         } catch {
             continue;
         }
@@ -165,55 +166,58 @@ export async function launchStealthPersistentContext(profileDir, {
     }
 
     const errors = [];
-    for (const { pkg, chromium } of engines) {
-        const isPatchright = pkg === 'patchright';
-        const args = [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            '--no-first-run',
-            '--no-default-browser-check',
-            '--password-store=basic',
-            '--lang=en-US',
-            `--window-size=${viewport.width},${viewport.height}`,
-            ...extraArgs,
-        ];
+    const headlessModes = headless ? [true] : [false, true];
+    for (const tryHeadless of headlessModes) {
+        for (const { pkg, chromium } of engines) {
+            const isPatchright = pkg === 'patchright';
+            const args = [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--password-store=basic',
+                '--lang=en-US',
+                `--window-size=${viewport.width},${viewport.height}`,
+                ...extraArgs,
+            ];
 
-        if (!isPatchright) {
-            args.push('--disable-blink-features=AutomationControlled');
-        }
-        if (proxy?.server) {
-            args.push('--webrtc-ip-handling-policy=disable_non_proxied_udp');
-        }
+            if (!isPatchright) {
+                args.push('--disable-blink-features=AutomationControlled');
+            }
+            if (proxy?.server) {
+                args.push('--webrtc-ip-handling-policy=disable_non_proxied_udp');
+            }
 
-        const baseOptions = {
-            headless,
-            viewport,
-            args,
-        };
-
-        if (!isPatchright) {
-            baseOptions.ignoreDefaultArgs = ['--enable-automation'];
-        }
-        if (display) {
-            baseOptions.env = { ...process.env, DISPLAY: display };
-        }
-        if (proxy?.server) {
-            baseOptions.proxy = {
-                server: proxy.server,
-                username: proxy.username || undefined,
-                password: proxy.password || undefined,
+            const baseOptions = {
+                headless: tryHeadless,
+                viewport,
+                args,
             };
-        }
 
-        for (const ch of channels) {
-            try {
-                const opts = ch ? { ...baseOptions, channel: ch } : baseOptions;
-                const context = await chromium.launchPersistentContext(profileDir, opts);
-                logger.info(`[BrowserEngine] Launched persistent context via ${pkg} (channel=${ch || 'default'}, headless=${headless})`);
-                return { context, engine: pkg, channel: ch || 'default' };
-            } catch (err) {
-                errors.push(`${pkg}/${ch || 'default'}: ${err.message}`);
+            if (!isPatchright) {
+                baseOptions.ignoreDefaultArgs = ['--enable-automation'];
+            }
+            if (!tryHeadless && display) {
+                baseOptions.env = { ...process.env, DISPLAY: display };
+            }
+            if (proxy?.server) {
+                baseOptions.proxy = {
+                    server: proxy.server,
+                    username: proxy.username || undefined,
+                    password: proxy.password || undefined,
+                };
+            }
+
+            for (const ch of channels) {
+                try {
+                    const opts = ch ? { ...baseOptions, channel: ch } : baseOptions;
+                    const context = await chromium.launchPersistentContext(profileDir, opts);
+                    logger.info(`[BrowserEngine] Launched persistent context via ${pkg} (channel=${ch || 'default'}, headless=${tryHeadless})`);
+                    return { context, engine: pkg, channel: ch || 'default' };
+                } catch (err) {
+                    errors.push(`${pkg}/${ch || 'default'}/headless=${tryHeadless}: ${err.message}`);
+                }
             }
         }
     }

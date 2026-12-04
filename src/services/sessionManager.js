@@ -423,16 +423,19 @@ export class SessionManager {
 
             const statusResult = await this.checkStatus();
 
-            // Trigger PM2 reload asynchronously after 500ms
-            setTimeout(async () => {
-                try {
-                    const { exec } = await import('child_process');
-                    logger.info('[SessionManager] Reloading PM2 process after browser profile upload...');
-                    exec('pm2 restart video-gen.dealerversal.com || pm2 restart avatar-automation-video || pm2 restart all', (err) => {
-                        if (err) logger.warn(`[SessionManager] PM2 reload note: ${err.message}`);
-                    });
-                } catch (e) { }
-            }, 500);
+            // Trigger PM2 reload asynchronously ONLY for this specific instance process if configured
+            const selfPm2Name = process.env.PM2_APP_NAME;
+            if (selfPm2Name && selfPm2Name.startsWith('avatar-inst-')) {
+                setTimeout(async () => {
+                    try {
+                        const { exec } = await import('child_process');
+                        logger.info(`[SessionManager] Reloading PM2 process ${selfPm2Name} after browser profile upload...`);
+                        exec(`pm2 restart "${selfPm2Name}"`, (err) => {
+                            if (err) logger.warn(`[SessionManager] PM2 reload note: ${err.message}`);
+                        });
+                    } catch (e) { }
+                }, 500);
+            }
 
             return {
                 success: true,
@@ -488,17 +491,6 @@ export class SessionManager {
 
         logger.info(`[SessionManager] Browser profile and sessions completely cleared on server.`);
 
-        // Trigger PM2 reload asynchronously after clearing profile
-        setTimeout(async () => {
-            try {
-                const { exec } = await import('child_process');
-                logger.info('[SessionManager] Reloading PM2 process after browser profile reset...');
-                exec('pm2 restart video-gen.dealerversal.com || pm2 restart avatar-automation-video || pm2 restart all', (err) => {
-                    if (err) logger.warn(`[SessionManager] PM2 reload note: ${err.message}`);
-                });
-            } catch (e) { }
-        }, 500);
-
-        return { success: true, message: 'Google browser profile successfully reset and server reloaded on VPS.' };
+        return { success: true, message: 'Google browser profile successfully reset on VPS.' };
     }
 }

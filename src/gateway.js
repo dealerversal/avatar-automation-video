@@ -170,13 +170,13 @@ app.use(async (req, res, next) => {
     const queryString = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
     const targetUrl = (subPath === '/' ? '' : subPath) + queryString || '/';
 
-    return proxyRequest(req, res, targetPort, targetUrl);
+    return proxyRequest(req, res, targetPort, targetUrl, firstSegment);
 });
 
 /**
  * Native HTTP streaming reverse proxy.
  */
-function proxyRequest(req, res, targetPort, targetPath) {
+function proxyRequest(req, res, targetPort, targetPath, instanceKey = null) {
     const isStream = targetPath.includes('/api/session/live/stream');
     const options = {
         hostname: '127.0.0.1',
@@ -199,6 +199,9 @@ function proxyRequest(req, res, targetPort, targetPath) {
     });
 
     proxyReq.on('error', (err) => {
+        if (instanceKey) {
+            instancePortCache.delete(instanceKey);
+        }
         logger.error(`[Gateway Proxy Error] targetPort=${targetPort} path=${targetPath}: ${err.message}`);
         if (!res.headersSent) {
             res.status(502).json({
