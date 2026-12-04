@@ -4,7 +4,7 @@ import path from 'path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
-import { closeLiveBrowser } from './liveBrowserManager.js';
+import { closeLiveBrowser, liveBrowserManager } from './liveBrowserManager.js';
 import {
     normalizeCookie,
     launchStealthPersistentContext,
@@ -79,6 +79,7 @@ function parseCookiesInput(input) {
 export class SessionManager {
     static _cachedStatus = null;
     static _cachedStatusTimestamp = 0;
+    static _inFlightCheck = null;
 
     /**
      * Checks if current browser-profile is logged into Google FX Flow.
@@ -110,6 +111,36 @@ export class SessionManager {
                     }
                 } catch (e) { }
             }
+            // Do not kill an active live browser session during passive status checks
+            if (liveBrowserManager.isActive() || liveBrowserManager.isSaving) {
+                return this._cachedStatus || {
+                    authenticated: false,
+                    liveBrowserActive: true,
+                    message: 'Live browser session is currently open.',
+                };
+            }
+        }
+
+        if (this._inFlightCheck) {
+            return await this._inFlightCheck;
+        }
+
+        this._inFlightCheck = this._runCheckStatus({ profileDir, statusCacheFile });
+        try {
+            return await this._inFlightCheck;
+        } finally {
+            this._inFlightCheck = null;
+        }
+    }
+
+    static async _runCheckStatus({ profileDir, statusCacheFile }) {
+        // If liveBrowserManager is currently saving & verifying, wait briefly so we don't collide on profileDir
+        const saveWaitDeadline = Date.now() + 15000;
+        while (liveBrowserManager.isSaving && Date.now() < saveWaitDeadline) {
+            await new Promise((r) => setTimeout(r, 300));
+        }
+        if (this._cachedStatus && Date.now() - (this._cachedStatusTimestamp || 0) < 30000) {
+            return this._cachedStatus;
         }
 
         const cookiesJsonPath = path.join(profileDir, 'cookies.json');

@@ -1,5 +1,5 @@
 import express from 'express';
-import { existsSync, rmSync } from 'fs';
+import { existsSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 import { config } from '../config.js';
 import { SessionManager } from '../services/sessionManager.js';
@@ -188,10 +188,22 @@ router.post('/live/abort', async (_req, res) => {
 // POST /api/session/live/save
 router.post('/live/save', async (_req, res) => {
     try {
-        await liveBrowserManager.saveAndClose();
+        const { verification } = await liveBrowserManager.saveAndClose();
+        const statusCacheFile = path.join(config.browser.profileDir, 'session-status.json');
+
+        if (verification?.authenticated) {
+            try {
+                writeFileSync(statusCacheFile, JSON.stringify(verification, null, 2), 'utf8');
+                SessionManager._cachedStatus = verification;
+                SessionManager._cachedStatusTimestamp = Date.now();
+            } catch {
+                // ignore cache write failure
+            }
+            return res.json({ success: true, ...verification });
+        }
+
         SessionManager._cachedStatus = null;
         SessionManager._cachedStatusTimestamp = 0;
-        const statusCacheFile = path.join(config.browser.profileDir, 'session-status.json');
         if (existsSync(statusCacheFile)) {
             try { rmSync(statusCacheFile, { force: true }); } catch {}
         }

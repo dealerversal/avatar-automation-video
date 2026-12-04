@@ -39,6 +39,7 @@ class LiveBrowserManager {
         this.googleUser = null;
         this.activeProxyServer = null;
         this.xvfbProc = null;
+        this.isSaving = false;
     }
 
     isActive() {
@@ -916,33 +917,92 @@ class LiveBrowserManager {
             throw new Error('No active live browser session to save.');
         }
 
-        this._addLog('Saving browser session profile...');
-        const cookieCount = await this._exportProfileState();
-        this._addLog('Session profile saved. Closing live browser & releasing profile lock...');
-
-        await this.stop({ skipExport: true });
-
-        // Clean heavy temporary caches while preserving auth tokens, cookies, LocalStorage & IndexedDB
+        this.isSaving = true;
         try {
-            const cacheDirs = [
-                'Default/Cache',
-                'Default/Code Cache',
-                'Default/GPUCache',
-                'Default/DawnCache',
-                'GraphiteDawnCache',
-                'Crashpad',
-            ];
-            for (const dir of cacheDirs) {
-                const fullPath = path.join(profileDir, dir);
-                if (existsSync(fullPath)) {
-                    rmSync(fullPath, { recursive: true, force: true });
+            this._addLog('Verifying active Google Flow session...');
+            const page = (this.activePage && !this.activePage.isClosed())
+                ? this.activePage
+                : this.pages.find((p) => p && !p.isClosed()) || null;
+
+            let user = this.googleUser || null;
+            let currentUrl = page ? (page.url() || '') : '';
+            let title = page ? await page.title().catch(() => '') : '';
+
+            if (page) {
+                user = (await this._extractGoogleUser(page)) || user;
+
+                // Ensure we verify on flow.google.com so Google Flow cookies & user info are fresh
+                if (!user || (!currentUrl.includes('flow.google.com') && !currentUrl.includes('labs.google/fx/tools/flow'))) {
+                    if (!currentUrl.includes('accounts.google.com')) {
+                        await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
+                        await page
+                            .waitForSelector('a[aria-label*="Google Account"], button[aria-label*="Google Account"], [aria-label*="@"], text=/Sign in|Log in/i', { timeout: 8000 })
+                            .catch(() => {});
+                        currentUrl = page.url() || currentUrl;
+                        title = await page.title().catch(() => title);
+                        user = (await this._extractGoogleUser(page)) || user;
+                    }
                 }
             }
-        } catch {
-            // ignore
-        }
 
-        return { saved: true, cookieCount };
+            this._addLog('Saving browser session profile...');
+            const cookieCount = await this._exportProfileState();
+            const cookies = await this.context.cookies().catch(() => []);
+            const hasGoogleCookies = cookies.some((c) =>
+                c.name.includes('SID') ||
+                c.name.includes('HSID') ||
+                c.name.includes('SSID') ||
+                c.name.includes('OSID') ||
+                c.name.includes('SAPISID') ||
+                c.name.includes('APISID')
+            );
+
+            const hasUser = Boolean(user && (user.name || user.email || user.avatar));
+            const authenticated = Boolean(hasGoogleCookies && !currentUrl.includes('accounts.google.com') && hasUser);
+
+            const verification = {
+                authenticated,
+                isExpired: !hasUser && hasGoogleCookies,
+                url: currentUrl,
+                title,
+                user,
+                cookieCount: cookies.length || cookieCount,
+                hasGoogleCookies,
+                lastVerified: new Date().toISOString(),
+                message: authenticated
+                    ? 'Successfully authenticated with Google Flow!'
+                    : (!hasUser && hasGoogleCookies
+                        ? 'Google session expired or user not logged in. Please re-authenticate.'
+                        : 'Not authenticated with Google. Please sign in and save again.'),
+            };
+
+            this._addLog('Session profile saved. Closing live browser & releasing profile lock...');
+            await this.stop({ skipExport: true });
+
+            // Clean heavy temporary caches while preserving auth tokens, cookies, LocalStorage & IndexedDB
+            try {
+                const cacheDirs = [
+                    'Default/Cache',
+                    'Default/Code Cache',
+                    'Default/GPUCache',
+                    'Default/DawnCache',
+                    'GraphiteDawnCache',
+                    'Crashpad',
+                ];
+                for (const dir of cacheDirs) {
+                    const fullPath = path.join(profileDir, dir);
+                    if (existsSync(fullPath)) {
+                        rmSync(fullPath, { recursive: true, force: true });
+                    }
+                }
+            } catch {
+                // ignore
+            }
+
+            return { saved: true, cookieCount, verification };
+        } finally {
+            this.isSaving = false;
+        }
     }
 
     _cleanupState() {
