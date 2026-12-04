@@ -4,57 +4,19 @@ import path from 'path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
-
-async function getChromium() {
-    // Prefer stealth-patched Playwright if installed on VPS, otherwise standard playwright
-    for (const pkg of ['patchright', 'rebrowser-playwright', 'playwright']) {
-        try {
-            const mod = await import(pkg);
-            if (mod?.chromium) return mod.chromium;
-        } catch {
-            // try next
-        }
-    }
-    const pw = await import('playwright');
-    return pw.chromium;
-}
+import {
+    normalizeCookie,
+    startVirtualDisplay,
+    stopVirtualDisplay,
+    launchStealthPersistentContext,
+    applyCleanUserAgentIfHeadless,
+} from '../utils/browserEngine.js';
 
 const GOOGLE_FX_URL = 'https://flow.google.com/';
 const GOOGLE_SIGNIN_URL = 'https://accounts.google.com/signin/v2/identifier?continue=' + encodeURIComponent(GOOGLE_FX_URL);
 const VIEWPORT_WIDTH = 1280;
 const VIEWPORT_HEIGHT = 800;
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes idle auto-cleanup
-
-function cleanStaleLocks(profileDir) {
-    if (!existsSync(profileDir)) return;
-    const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile', 'DevToolsActivePort'];
-    for (const file of lockFiles) {
-        const lockPath = path.join(profileDir, file);
-        if (existsSync(lockPath)) {
-            try {
-                rmSync(lockPath, { force: true });
-            } catch {
-                // ignore
-            }
-        }
-    }
-}
-
-function normalizeCookie(cookie) {
-    const clean = {
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain || '.google.com',
-        path: cookie.path || '/',
-        expires: cookie.expires && cookie.expires > 0 ? cookie.expires : Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
-        httpOnly: Boolean(cookie.httpOnly),
-        secure: Boolean(cookie.secure),
-    };
-    if (['Strict', 'Lax', 'None'].includes(cookie.sameSite)) {
-        clean.sameSite = cookie.sameSite;
-    }
-    return clean;
-}
 
 class LiveBrowserManager {
     constructor() {
@@ -76,6 +38,7 @@ class LiveBrowserManager {
         this.fallbackShotTimer = null;
         this.googleUser = null;
         this.activeProxyServer = null;
+        this.xvfbProc = null;
     }
 
     isActive() {
@@ -190,44 +153,6 @@ class LiveBrowserManager {
         }
     }
 
-    async _applyCleanUserAgent(cdp) {
-        try {
-            const { userAgent, product } = await cdp.send('Browser.getVersion');
-            const cleanUA = (userAgent || '').replace(/HeadlessChrome\//g, 'Chrome/');
-            const major = (product?.match(/\/(\d+)\./) || cleanUA.match(/Chrome\/(\d+)\./) || [])[1] || '134';
-            const isLinux = process.platform === 'linux';
-            const isMac = process.platform === 'darwin';
-            const arch = process.arch === 'arm64' ? 'arm' : 'x86';
-
-            await cdp.send('Emulation.setUserAgentOverride', {
-                userAgent: cleanUA,
-                acceptLanguage: 'en-US,en',
-                platform: isLinux ? 'Linux x86_64' : isMac ? 'MacIntel' : 'Win32',
-                userAgentMetadata: {
-                    brands: [
-                        { brand: 'Google Chrome', version: major },
-                        { brand: 'Chromium', version: major },
-                        { brand: 'Not(A:Brand', version: '24' },
-                    ],
-                    fullVersionList: [
-                        { brand: 'Google Chrome', version: `${major}.0.0.0` },
-                        { brand: 'Chromium', version: `${major}.0.0.0` },
-                        { brand: 'Not(A:Brand', version: '24.0.0.0' },
-                    ],
-                    platform: isLinux ? 'Linux' : isMac ? 'macOS' : 'Windows',
-                    platformVersion: isLinux ? '6.5.0' : isMac ? '14.0.0' : '15.0.0',
-                    architecture: arch,
-                    model: '',
-                    mobile: false,
-                    bitness: '64',
-                    wow64: false,
-                },
-            });
-        } catch (err) {
-            logger.warn(`[LiveBrowser] Could not apply clean UA override: ${err.message}`);
-        }
-    }
-
     async _attachScreencast(page) {
         if (!page || page.isClosed()) return;
 
@@ -248,7 +173,7 @@ class LiveBrowserManager {
             const cdp = await this.context.newCDPSession(page);
             this.cdpSession = cdp;
 
-            await this._applyCleanUserAgent(cdp);
+            await applyCleanUserAgentIfHeadless(cdp);
 
             cdp.on('Page.screencastFrame', async ({ data, sessionId }) => {
                 cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
@@ -354,7 +279,7 @@ class LiveBrowserManager {
         this._touchIdleTimer();
 
         const requestedProxyServer = proxy?.server || null;
-        if (this.context && requestedProxyServer && this.activeProxyServer !== requestedProxyServer) {
+        if (this.context && this.activeProxyServer !== requestedProxyServer) {
             await this.stop();
         }
 
@@ -379,55 +304,40 @@ class LiveBrowserManager {
             if (!existsSync(profileDir)) {
                 mkdirSync(profileDir, { recursive: true });
             }
-            cleanStaleLocks(profileDir);
 
-            const chromium = await getChromium();
-            const isHeadless = process.env.LIVE_BROWSER_HEADLESS === 'false' ? false : config.browser.headless;
+            let isHeadless = config.browser.headless;
+            let display = null;
 
-            const launchOptions = {
-                headless: isHeadless,
-                viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
-                ignoreDefaultArgs: ['--enable-automation'],
-                args: [
-                    '--no-sandbox',
-                    '--disable-setuid-sandbox',
-                    '--disable-blink-features=AutomationControlled',
-                    '--disable-dev-shm-usage',
-                    '--no-first-run',
-                    '--no-default-browser-check',
-                    '--password-store=basic',
-                    '--lang=en-US',
-                    `--window-size=${VIEWPORT_WIDTH},${VIEWPORT_HEIGHT}`,
-                ],
-            };
+            if (process.env.LIVE_BROWSER_HEADLESS === 'true') {
+                isHeadless = true;
+            } else if (process.platform === 'linux') {
+                const vDisplay = await startVirtualDisplay(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+                if (vDisplay.display) {
+                    display = vDisplay.display;
+                    this.xvfbProc = vDisplay.xvfbProc;
+                    isHeadless = false;
+                } else if (process.env.LIVE_BROWSER_HEADLESS === 'false') {
+                    isHeadless = false;
+                }
+            } else {
+                isHeadless = false;
+            }
 
             if (proxy && proxy.server) {
-                launchOptions.proxy = {
-                    server: proxy.server,
-                    username: proxy.username || undefined,
-                    password: proxy.password || undefined,
-                };
                 this.activeProxyServer = proxy.server;
                 this._addLog(`Using proxy: ${proxy.server}`);
             } else {
                 this.activeProxyServer = null;
             }
 
-            // Launch real Chrome or full Chromium (avoiding chromium-headless-shell which Google blocks)
-            let launched = false;
-            for (const ch of ['chrome', 'chromium', null]) {
-                try {
-                    const opts = ch ? { ...launchOptions, channel: ch } : launchOptions;
-                    this.context = await chromium.launchPersistentContext(profileDir, opts);
-                    launched = true;
-                    break;
-                } catch {
-                    // try next channel
-                }
-            }
-            if (!launched || !this.context) {
-                throw new Error('Could not launch Chrome or Chromium browser context.');
-            }
+            const { context, engine, channel } = await launchStealthPersistentContext(profileDir, {
+                headless: isHeadless,
+                viewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT },
+                proxy,
+                display,
+            });
+            this.context = context;
+            this._addLog(`Browser engine: ${engine} (${channel}, ${isHeadless ? 'headless' : 'headed'})`);
 
             // Inject existing cookies.json / storageState.json if present
             const cookiesJsonPath = path.join(profileDir, 'cookies.json');
@@ -1049,6 +959,8 @@ class LiveBrowserManager {
         this.pages = [];
         this.context = null;
         this.activeProxyServer = null;
+        stopVirtualDisplay(this.xvfbProc);
+        this.xvfbProc = null;
         if (this.automationState !== 'authenticated') {
             this.automationState = 'idle';
         }

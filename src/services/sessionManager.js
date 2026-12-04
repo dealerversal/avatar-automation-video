@@ -1,11 +1,15 @@
 // src/services/sessionManager.js
-import { chromium } from 'playwright';
 import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import path from 'path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
 import { closeLiveBrowser } from './liveBrowserManager.js';
+import {
+    normalizeCookie,
+    launchStealthPersistentContext,
+    applyCleanUserAgentIfHeadless,
+} from '../utils/browserEngine.js';
 
 const GOOGLE_FX_URL = 'https://flow.google.com/';
 
@@ -72,22 +76,6 @@ function parseCookiesInput(input) {
     return [];
 }
 
-function normalizeCookie(cookie) {
-    const clean = {
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain || '.google.com',
-        path: cookie.path || '/',
-        expires: cookie.expires && cookie.expires > 0 ? cookie.expires : Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
-        httpOnly: Boolean(cookie.httpOnly),
-        secure: Boolean(cookie.secure),
-    };
-    if (['Strict', 'Lax', 'None'].includes(cookie.sameSite)) {
-        clean.sameSite = cookie.sameSite;
-    }
-    return clean;
-}
-
 export class SessionManager {
     static _cachedStatus = null;
     static _cachedStatusTimestamp = 0;
@@ -145,23 +133,12 @@ export class SessionManager {
         await closeSharedContext();
 
         let context = null;
-        const checkOptions = {
-            headless: true,
-            args: [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-blink-features=AutomationControlled',
-                '--disable-gpu',
-                '--disable-dev-shm-usage',
-            ],
-            viewport: { width: 1280, height: 720 },
-            userAgent:
-                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-        };
-
         try {
-            // Launch Playwright Chromium directly (skip non-existent channel: 'chrome' on Linux)
-            context = await chromium.launchPersistentContext(profileDir, checkOptions);
+            const launched = await launchStealthPersistentContext(profileDir, {
+                headless: true,
+                viewport: { width: 1280, height: 720 },
+            });
+            context = launched.context;
 
             // Auto-inject decrypted cookies if cookies.json or storageState.json exists in profileDir
             if (existsSync(cookiesJsonPath)) {
@@ -186,14 +163,20 @@ export class SessionManager {
                 }
             }
 
-            await context.addInitScript(() => {
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                window.navigator.chrome = { runtime: {} };
-                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-                Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-            });
+            if (launched.engine !== 'patchright') {
+                await context.addInitScript(() => {
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                    window.navigator.chrome = { runtime: {} };
+                    Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                    Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+                });
+            }
 
             const page = await context.newPage();
+            const cdp = await context.newCDPSession(page).catch(() => null);
+            if (cdp) {
+                await applyCleanUserAgentIfHeadless(cdp);
+            }
             await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
             // Wait for account button or sign in indicators
@@ -314,17 +297,11 @@ export class SessionManager {
 
         let context = null;
         try {
-            context = await chromium.launchPersistentContext(profileDir, {
+            const launched = await launchStealthPersistentContext(profileDir, {
                 headless: true,
-                args: [
-                    '--no-sandbox',
-                    '--disable-setuid-sandbox',
-                    '--disable-blink-features=AutomationControlled',
-                    '--disable-gpu',
-                    '--disable-dev-shm-usage',
-                ],
                 viewport: { width: 1280, height: 720 },
             });
+            context = launched.context;
 
             const page = await context.newPage();
 

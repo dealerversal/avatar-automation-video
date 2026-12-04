@@ -23,6 +23,7 @@
     "jsonwebtoken": "^9.0.3",
     "mongodb": "^7.5.0",
     "openai": "^4.86.0",
+    "patchright": "^1.64.3",
     "playwright": "^1.50.1",
     "uuid": "^11.1.0",
     "winston": "^3.17.0"

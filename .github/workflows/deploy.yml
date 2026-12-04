@@ -90,7 +90,12 @@ jobs:
             cd ${{ env.PROJECT_PATH }}
             npm install --production
 
-            # Install Playwright browser dependencies if needed
+            # Install Xvfb for headed virtual display & real Chrome + Patchright Chromium browsers
+            if ! command -v Xvfb &> /dev/null; then
+              apt-get update && apt-get install -y xvfb || true
+            fi
+            npx patchright install chrome --with-deps || npx playwright install chrome --with-deps || true
+            npx patchright install chromium --with-deps || true
             npx playwright install chromium --with-deps || true
 
             # Restart the application using ecosystem config with server-specific process name
