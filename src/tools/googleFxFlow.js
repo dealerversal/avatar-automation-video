@@ -21,8 +21,24 @@ let isInitializing = false;
 let sharedProjectPage = null;
 let lastExtractedFramePath = null;
 let lastExtractedFrameUrl = null;
+const diagnosedPages = new WeakSet();
+
+export function isTargetClosedError(err) {
+    const msg = String(err?.message || err || '').toLowerCase();
+    return (
+        msg.includes('target page, context or browser has been closed') ||
+        msg.includes('target closed') ||
+        msg.includes('browser has been closed') ||
+        msg.includes('context has been closed') ||
+        msg.includes('session closed') ||
+        msg.includes('page has been closed') ||
+        msg.includes('protocol error') ||
+        msg.includes('crashed')
+    );
+}
 
 export async function closeSharedContext() {
+    sharedProjectPage = null;
     if (sharedContext) {
         const ctxToClose = sharedContext;
         sharedContext = null;
@@ -142,15 +158,44 @@ export class GoogleFxFlowTool extends BaseTool {
         };
     }
 
+    _attachPageDiagnostics(page) {
+        if (!page || diagnosedPages.has(page)) return page;
+        diagnosedPages.add(page);
+        page.on('close', () => {
+            if (sharedProjectPage === page) sharedProjectPage = null;
+            console.warn('[GoogleFX] ⚠️ Browser page closed.');
+        });
+        page.on('crash', () => {
+            if (sharedProjectPage === page) sharedProjectPage = null;
+            console.error('[GoogleFX] ❌ Browser page crashed!');
+        });
+        return page;
+    }
+
+    async _acquirePage(context) {
+        const existingPages = context.pages().filter((p) => !p.isClosed());
+        const blankPage = existingPages.find((p) => {
+            try { return p.url() === 'about:blank'; } catch { return false; }
+        });
+        const page = blankPage || (await context.newPage());
+        return this._attachPageDiagnostics(page);
+    }
+
     async _getSharedContext() {
         if (sharedContext) {
             try {
+                const openPage = sharedContext.pages().find((p) => !p.isClosed());
+                if (openPage) {
+                    await openPage.evaluate(() => true);
+                    return sharedContext;
+                }
                 const testPage = await sharedContext.newPage();
                 await testPage.close();
                 return sharedContext;
             } catch (err) {
-                console.warn(`[GoogleFX] ⚠️ Singleton context lost. Reinitializing...`);
+                console.warn(`[GoogleFX] ⚠️ Singleton context lost (${err.message}). Reinitializing...`);
                 sharedContext = null;
+                sharedProjectPage = null;
             }
         }
 
@@ -199,6 +244,11 @@ export class GoogleFxFlowTool extends BaseTool {
                     '--disable-renderer-backgrounding',
                     '--disable-http2',
                     '--disable-quic',
+                    '--disable-site-isolation-trials',
+                    '--disable-extensions',
+                    '--disable-background-networking',
+                    '--disable-default-apps',
+                    '--disable-sync',
                 ],
                 viewport: { width: 1280, height: 800 },
                 userAgent:
@@ -228,6 +278,12 @@ export class GoogleFxFlowTool extends BaseTool {
             } catch (e1) {
                 sharedContext = await chromium.launchPersistentContext(profileDir, launchOptions);
             }
+
+            sharedContext.on('close', () => {
+                sharedContext = null;
+                sharedProjectPage = null;
+                console.warn('[GoogleFX] ⚠️ Shared browser context was closed.');
+            });
 
             // Auto-inject decrypted cookies if cookies.json or storageState.json exists in profileDir
             const cookiesJsonPath = path.join(profileDir, 'cookies.json');
@@ -407,108 +463,111 @@ export class GoogleFxFlowTool extends BaseTool {
 
         try {
             // ── Scene 2+ OR Retry: Reuse shared project page if available ──────────────────
-            const canReuseProjectPage = sharedProjectPage && !sharedProjectPage.isClosed() && sharedProjectPage.url().includes('/project/');
+            let canReuseProjectPage = false;
+            try {
+                canReuseProjectPage = Boolean(sharedProjectPage && !sharedProjectPage.isClosed() && sharedProjectPage.url().includes('/project/'));
+            } catch {
+                sharedProjectPage = null;
+                canReuseProjectPage = false;
+            }
 
             if (canReuseProjectPage) {
-                console.log(`\n♻️  [SAME SESSION] Reusing existing open project editor (${sharedProjectPage.url()}) — NO new project created!`);
-                page = sharedProjectPage;
+                try {
+                    console.log(`\n♻️  [SAME SESSION] Reusing existing open project editor (${sharedProjectPage.url()}) — NO new project created!`);
+                    page = this._attachPageDiagnostics(sharedProjectPage);
 
-                // Ensure session drawer is open
-                await this._clickExpandButton(page);
-                await page.waitForTimeout(600);
-
-                if (sceneNumber > 1) {
-                    // Step 1: Upload and attach the LAST FRAME of the previous scene [STEP 1/2]
-                    const frameToAttach = previousSceneLastFrameUrl || lastExtractedFramePath || lastExtractedFrameUrl || effectiveMediaUrl;
-                    console.log(`\n🖼️ [Scene ${sceneNumber}] [STEP 1/2] Attaching last frame of previous scene to prompt bar: ${frameToAttach}...`);
-                    if (frameToAttach) {
-                        await this._uploadMediaFromUrl(page, frameToAttach, itemId);
-                        console.log(`      ✅ [Scene ${sceneNumber}] Attached previous scene last frame to prompt bar!`);
-                    } else {
-                        console.warn(`      ⚠️ No last frame found for scene ${sceneNumber}!`);
-                    }
-                } else if (effectiveMediaUrl) {
-                    // Scene 1 retry: ensure reference media is in prompt bar
-                    const hasChip = await page.evaluate(() => {
-                        return Array.from(document.querySelectorAll('button.chip-container, button[class*="chip-container"]')).some(el => el.offsetWidth > 0);
-                    });
-                    if (!hasChip) {
-                        console.log(`\n🖼️ [Scene 1 Retry] Attaching reference storyboard image to prompt bar: ${effectiveMediaUrl}...`);
-                        await this._uploadMediaFromUrl(page, effectiveMediaUrl, itemId);
-                    }
-                }
-
-                // Step 2: Ensure Avatar ("me") is explicitly attached to prompt bar alongside reference image [STEP 2/2]
-                const barStatus = await this._checkPromptBarAttachments(page);
-                console.log(`      🔎 [Scene ${sceneNumber}] Prompt bar status: total=${barStatus.totalCount}, hasAvatar=${barStatus.hasAvatar}, hasImage=${barStatus.hasImage}`);
-
-                if (barStatus.hasAvatar) {
-                    console.log(`      ✅ [Scene ${sceneNumber}] Avatar "${effectiveAvatarName}" ALREADY in prompt bar.`);
-                } else if (effectiveAvatarName) {
-                    this._lastAvatarName = effectiveAvatarName;
-                    console.log(`\n👤 [Scene ${sceneNumber}] [STEP 2/2] Adding Avatar "${effectiveAvatarName}" to prompt bar...`);
+                    // Ensure session drawer is open
                     await this._clickExpandButton(page);
-                    await page.waitForTimeout(500);
-                    await this._addAvatarToPrompt(page, effectiveAvatarName);
-                }
+                    await page.waitForTimeout(600);
 
-                // Step 3: Final confirmation (1 Avatar + 1 Image)
-                const finalBarStatus = await this._checkPromptBarAttachments(page);
-                console.log(`      ✅ [Scene ${sceneNumber}] Ready to generate: 1 Image + 1 Avatar confirmed in prompt bar (chips: ${finalBarStatus.totalCount}).`);
+                    if (sceneNumber > 1) {
+                        // Step 1: Upload and attach the LAST FRAME of the previous scene [STEP 1/2]
+                        const frameToAttach = previousSceneLastFrameUrl || lastExtractedFramePath || lastExtractedFrameUrl || effectiveMediaUrl;
+                        console.log(`\n🖼️ [Scene ${sceneNumber}] [STEP 1/2] Attaching last frame of previous scene to prompt bar: ${frameToAttach}...`);
+                        if (frameToAttach) {
+                            await this._uploadMediaFromUrl(page, frameToAttach, itemId);
+                            console.log(`      ✅ [Scene ${sceneNumber}] Attached previous scene last frame to prompt bar!`);
+                        } else {
+                            console.warn(`      ⚠️ No last frame found for scene ${sceneNumber}!`);
+                        }
+                    } else if (effectiveMediaUrl) {
+                        // Scene 1 retry: ensure reference media is in prompt bar
+                        const hasChip = await page.evaluate(() => {
+                            return Array.from(document.querySelectorAll('button.chip-container, button[class*="chip-container"]')).some(el => el.offsetWidth > 0);
+                        });
+                        if (!hasChip) {
+                            console.log(`\n🖼️ [Scene 1 Retry] Attaching reference storyboard image to prompt bar: ${effectiveMediaUrl}...`);
+                            await this._uploadMediaFromUrl(page, effectiveMediaUrl, itemId);
+                        }
+                    }
 
-                // Step 4: Submit Scene prompt — preserve full cleanPrompt with exact verbatim voiceover script
-                const scenePrompt = cleanPrompt;
-                this._lastPrompt = scenePrompt;
-                console.log(`\n⌨️ [Scene ${sceneNumber}] Submitting prompt into generation bar: "${scenePrompt}"...`);
-                const postSubmitUrls = await this._submitPrompt(page, scenePrompt);
-                console.log(`      ✅ [Scene ${sceneNumber}] Prompt submitted!`);
+                    // Step 2: Ensure Avatar ("me") is explicitly attached to prompt bar alongside reference image [STEP 2/2]
+                    const barStatus = await this._checkPromptBarAttachments(page);
+                    console.log(`      🔎 [Scene ${sceneNumber}] Prompt bar status: total=${barStatus.totalCount}, hasAvatar=${barStatus.hasAvatar}, hasImage=${barStatus.hasImage}`);
 
-                // Step 5: Extract result
-                const allExcludedUrls = Array.from(new Set([...(postSubmitUrls || [])]));
-                result = await this._extractResult(page, type, itemId, allExcludedUrls);
+                    if (barStatus.hasAvatar) {
+                        console.log(`      ✅ [Scene ${sceneNumber}] Avatar "${effectiveAvatarName}" ALREADY in prompt bar.`);
+                    } else if (effectiveAvatarName) {
+                        this._lastAvatarName = effectiveAvatarName;
+                        console.log(`\n👤 [Scene ${sceneNumber}] [STEP 2/2] Adding Avatar "${effectiveAvatarName}" to prompt bar...`);
+                        await this._clickExpandButton(page);
+                        await page.waitForTimeout(500);
+                        await this._addAvatarToPrompt(page, effectiveAvatarName);
+                    }
 
-                if (sceneNumber >= totalScenes && result && result.videoUrl) {
+                    // Step 3: Final confirmation (1 Avatar + 1 Image)
+                    const finalBarStatus = await this._checkPromptBarAttachments(page);
+                    console.log(`      ✅ [Scene ${sceneNumber}] Ready to generate: 1 Image + 1 Avatar confirmed in prompt bar (chips: ${finalBarStatus.totalCount}).`);
+
+                    // Step 4: Submit Scene prompt — preserve full cleanPrompt with exact verbatim voiceover script
+                    const scenePrompt = cleanPrompt;
+                    this._lastPrompt = scenePrompt;
+                    console.log(`\n⌨️ [Scene ${sceneNumber}] Submitting prompt into generation bar: "${scenePrompt}"...`);
+                    const postSubmitUrls = await this._submitPrompt(page, scenePrompt);
+                    console.log(`      ✅ [Scene ${sceneNumber}] Prompt submitted!`);
+
+                    // Step 5: Extract result
+                    const allExcludedUrls = Array.from(new Set([...(postSubmitUrls || [])]));
+                    result = await this._extractResult(page, type, itemId, allExcludedUrls);
+
+                    if (sceneNumber >= totalScenes && result && result.videoUrl) {
+                        sharedProjectPage = null;
+                    }
+                } catch (reuseErr) {
+                    if (!isTargetClosedError(reuseErr)) {
+                        throw reuseErr;
+                    }
+                    console.warn(`\n⚠️ [GoogleFX] Shared project page/browser closed during reuse (${reuseErr.message}) — rebuilding browser & falling back to fresh project recovery...`);
+                    await closeSharedContext();
                     sharedProjectPage = null;
+                    page = null;
+                    result = null;
                 }
-            } else {
-            // ── Scene 1 (or fallback): Full new project flow ──────────────────────
+            }
+
+            if (!result) {
+            // ── Scene 1 (or fallback after closed reused page): Full new project flow ──
 
             console.log(`\n[1/5] 🚀 Getting shared browser context...`);
             context = await this._getSharedContext();
 
-            try {
-                page = await context.newPage();
-            } catch (err) {
-                console.warn(`[GoogleFX] ⚠️ Context error, retrying...`);
-                await closeSharedContext();
-                context = await this._getSharedContext();
-                page = await context.newPage();
-            }
-
-            // 1. Navigate to Google FX Flow
-            console.log(`\n[2/6] 🌍 Navigating to ${GOOGLE_FX_URL} ...`);
-            await page.goto(GOOGLE_FX_URL, { waitUntil: 'commit', timeout: config.browser.timeoutMs });
-            await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
-            await page.waitForTimeout(2500);
-            await this._dismissOverlays(page);
-            const currentUrl = page.url();
-            console.log(`      ✅ Page loaded: ${currentUrl}`);
-
-            // ── Session check: if redirected to Google login, session has expired ──
-            if (currentUrl.includes('accounts.google.com') || currentUrl.includes('signin') || currentUrl.includes('accountchooser')) {
-                throw new Error(
-                    'Google session expired — browser was redirected to login page. ' +
-                    'Please open the browser profile manually, log in to labs.google/fx/tools/flow, ' +
-                    'then retry the request.'
-                );
-            }
-
-            // 2. Always click "New Project" button first (with multi-attempt new project retry if generation stalls)
+            // 2. Always click "New Project" button first (with multi-attempt recovery if page/context closes)
             const MAX_PROJECT_ATTEMPTS = 3;
             result = null;
 
             for (let projectAttempt = 1; projectAttempt <= MAX_PROJECT_ATTEMPTS; projectAttempt++) {
                 try {
+                    if (!page || page.isClosed()) {
+                        try {
+                            page = await this._acquirePage(context);
+                        } catch (ctxErr) {
+                            console.warn(`[GoogleFX] ⚠️ Context error acquiring page (${ctxErr.message}), restarting browser context...`);
+                            await closeSharedContext();
+                            context = await this._getSharedContext();
+                            page = await this._acquirePage(context);
+                        }
+                    }
+
                     if (projectAttempt > 1) {
                         console.log(`\n🔄 [GoogleFX] [RETRY ATTEMPT ${projectAttempt}/${MAX_PROJECT_ATTEMPTS}] Retrying in SAME session / project editor...`);
                         if (page && !page.isClosed() && page.url().includes('/project/')) {
@@ -517,15 +576,31 @@ export class GoogleFxFlowTool extends BaseTool {
                             await this._dismissOverlays(page);
                         } else {
                             if (page && !page.isClosed()) await page.close().catch(() => {});
-                            page = await context.newPage();
-                            await page.goto(GOOGLE_FX_URL, { waitUntil: 'commit', timeout: config.browser.timeoutMs });
-                            await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+                            page = await this._acquirePage(context);
+                            await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
                             await page.waitForTimeout(2500);
                             await this._dismissOverlays(page);
                             await this._createNewProject(page, false);
                             sharedProjectPage = page;
                         }
                     } else {
+                        // Initial navigation to Google FX Flow
+                        console.log(`\n[2/6] 🌍 Navigating to ${GOOGLE_FX_URL} ...`);
+                        await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
+                        await page.waitForTimeout(2500);
+                        await this._dismissOverlays(page);
+                        const currentUrl = page.url();
+                        console.log(`      ✅ Page loaded: ${currentUrl}`);
+
+                        // ── Session check: if redirected to Google login, session has expired ──
+                        if (currentUrl.includes('accounts.google.com') || currentUrl.includes('signin') || currentUrl.includes('accountchooser')) {
+                            throw new Error(
+                                'Google session expired — browser was redirected to login page. ' +
+                                'Please open the browser profile manually, log in to labs.google/fx/tools/flow, ' +
+                                'then retry the request.'
+                            );
+                        }
+
                         if (!page.url().includes('/project/')) {
                             console.log(`\n[3/6] ➕ Entering project editor...`);
                             await this._createNewProject(page, false);
@@ -695,6 +770,15 @@ export class GoogleFxFlowTool extends BaseTool {
                     break; // SUCCESS! Break out of project attempt loop
                 } catch (projErr) {
                     console.warn(`\n⚠️ [GoogleFX] Generation error in current project: ${projErr.message}`);
+                    if (isTargetClosedError(projErr) && projectAttempt < MAX_PROJECT_ATTEMPTS) {
+                        console.warn(`      🔄 Browser/page closed on attempt ${projectAttempt}/${MAX_PROJECT_ATTEMPTS} — tearing down dead context & recovering...`);
+                        await closeSharedContext();
+                        sharedProjectPage = null;
+                        page = null;
+                        await new Promise((r) => setTimeout(r, 2000));
+                        context = await this._getSharedContext();
+                        continue;
+                    }
                     if (page && !page.isClosed() && page.url().includes('/project/')) {
                         sharedProjectPage = page;
                         console.log(`      ♻️  Preserving project URL (${page.url()}) — staying in SAME project!`);
@@ -793,7 +877,8 @@ export class GoogleFxFlowTool extends BaseTool {
                 sharedProjectPage = page;
                 console.log(`      📌 [SAME PROJECT] Preserving active project editor page (${page.url()}) for retry or next scene.`);
             } else {
-                console.log(`      📌 Multi-scene flow in progress — keeping browser open.`);
+                sharedProjectPage = null;
+                console.log(`      ⚠️ Browser page closed or not inside a project — cleared stale project page reference.`);
             }
         }
     }
@@ -808,8 +893,7 @@ export class GoogleFxFlowTool extends BaseTool {
         // If not on main lander, or forceNavigate, navigate to GOOGLE_FX_URL first to locate New Project button
         if (forceNavigate || (!page.url().includes('flow.google.com') && !page.url().includes('labs.google/fx/tools/flow'))) {
             console.log(`      🌍 Navigating to main flow landing page to open New Project...`);
-            await page.goto(GOOGLE_FX_URL, { waitUntil: 'commit', timeout: config.browser.timeoutMs });
-            await page.waitForLoadState('domcontentloaded', { timeout: 30000 }).catch(() => {});
+            await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
             await page.waitForTimeout(2500);
             await this._dismissOverlays(page);
         }

@@ -2,7 +2,7 @@
 import { getJobsCollection } from '../db.js';
 import { registry } from '../mcp/registry.js';
 import { logger } from '../utils/logger.js';
-import { triggerServerRestart } from '../utils/restart.js';
+import { triggerServerRestart, cancelScheduledRestart } from '../utils/restart.js';
 import { closeSharedContext } from '../tools/googleFxFlow.js';
 
 
@@ -17,6 +17,7 @@ class GenerationQueue {
      * @param {object} jobData - { itemId, type, prompt, settings }
      */
     addJob(jobData) {
+        cancelScheduledRestart();
         this.queue.push(jobData);
         logger.info(`[Queue] Added job ${jobData.itemId} to queue. Current length: ${this.queue.length}`);
         console.log(`📥 [Queue] Job ${jobData.itemId} added. Total in queue: ${this.queue.length}`);
@@ -119,7 +120,7 @@ class GenerationQueue {
             const isLastScene = sceneNumber >= totalScenes;
             if (isLastScene) {
                 // Schedule server restart (PM2 on VPS / node --watch locally) 3s after browser closed & DB updated
-                triggerServerRestart(3000);
+                triggerServerRestart(3000, () => !this.isProcessing && this.queue.length === 0);
             } else {
                 console.log(`📌 [Queue Worker] Scene ${sceneNumber}/${totalScenes} finished. Keeping server and session active for next scene.`);
             }
@@ -131,9 +132,19 @@ class GenerationQueue {
 
             if (currentRetryCount < maxRetries) {
                 const nextRetryCount = currentRetryCount + 1;
-                logger.warn(`[Queue Worker] Job ${itemId} failed (Attempt ${currentRetryCount + 1}/${maxRetries + 1}). Tearing down browser context & scheduling retry #${nextRetryCount}/${maxRetries} in 5s. Error: ${err.message}`);
+                const errMsgLower = (err.message || '').toLowerCase();
+                const isBrowserDead =
+                    errMsgLower.includes('target page, context or browser has been closed') ||
+                    errMsgLower.includes('target closed') ||
+                    errMsgLower.includes('browser has been closed') ||
+                    errMsgLower.includes('context has been closed') ||
+                    errMsgLower.includes('session closed') ||
+                    errMsgLower.includes('page has been closed') ||
+                    errMsgLower.includes('protocol error') ||
+                    errMsgLower.includes('crashed');
+
+                logger.warn(`[Queue Worker] Job ${itemId} failed (Attempt ${currentRetryCount + 1}/${maxRetries + 1}). ${isBrowserDead ? 'Tearing down dead browser context &' : 'Preserving browser session &'} scheduling retry #${nextRetryCount}/${maxRetries} in 5s. Error: ${err.message}`);
                 console.error(`\n⚠️  [Queue Worker] Job ${itemId} FAILED (Attempt ${currentRetryCount + 1}/${maxRetries + 1}): ${err.message}`);
-                console.log(`🔄 [Queue Worker] Closing browser context & scheduling Retry #${nextRetryCount} in 5 seconds...\n`);
 
                 await jobsCol.updateOne(
                     { itemId },
@@ -147,18 +158,21 @@ class GenerationQueue {
                     }
                 );
 
-                // 1. Keep shared browser context & project page intact for same-session retry (no new project)
-                console.log(`♻️ [Queue Worker] Preserving browser context & project session for retry #${nextRetryCount} (same session, no new project)...`);
+                if (isBrowserDead) {
+                    console.log(`🔄 [Queue Worker] Closing broken browser context & scheduling Retry #${nextRetryCount} in 5 seconds...\n`);
+                    await closeSharedContext();
+                } else {
+                    console.log(`♻️ [Queue Worker] Preserving browser context & project session for retry #${nextRetryCount} (same session, no new project)...`);
+                }
 
-                // 2. Wait 5 seconds for resources to settle
+                // Wait 5 seconds for resources to settle
                 await new Promise((resolve) => setTimeout(resolve, 5000));
 
-                // 3. Re-enqueue request for retry
+                // Re-enqueue request for retry
                 if (!this.queue.some(j => j.itemId === itemId)) {
                     this.addJob({
                         ...currentJobData,
                         retryCount: nextRetryCount,
-                        // proxy remains the same for retries — avatar VPS side handles retry with fresh browser
                     });
                 }
             } else {
@@ -179,8 +193,9 @@ class GenerationQueue {
                     }
                 );
 
-                // Schedule server restart 3s after final job failure
-                triggerServerRestart(3000);
+                // Close dead context on permanent failure and schedule restart only if idle
+                await closeSharedContext();
+                triggerServerRestart(3000, () => !this.isProcessing && this.queue.length === 0);
             }
         } finally {
             this.isProcessing = false;

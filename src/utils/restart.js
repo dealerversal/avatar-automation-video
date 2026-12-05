@@ -4,20 +4,44 @@ import { utimesSync, existsSync } from 'fs';
 import path from 'path';
 import { logger } from './logger.js';
 
+let pendingRestartTimer = null;
+
+/**
+ * Cancels any pending scheduled server restart (e.g., when a new job arrives in the queue).
+ */
+export function cancelScheduledRestart() {
+    if (pendingRestartTimer) {
+        clearTimeout(pendingRestartTimer);
+        pendingRestartTimer = null;
+        logger.info('[Restart] Cancelled pending scheduled server restart because a new job arrived.');
+    }
+}
+
 /**
  * Triggers process restart after project completion, browser close, and DB/R2 updates.
  * Supports both PM2 on VPS and local npm run dev (node --watch).
- * 
+ *
  * @param {number} delayMs Delay in milliseconds before triggering restart (default: 3000)
+ * @param {() => boolean} [shouldProceedFn] Optional guard evaluated right before restarting
  */
-export function triggerServerRestart(delayMs = 3000) {
+export function triggerServerRestart(delayMs = 3000, shouldProceedFn = null) {
+    cancelScheduledRestart();
+
     const appName = process.env.PM2_APP_NAME ||
         (process.env.INSTANCE_ID ? `avatar-inst-${process.env.INSTANCE_ID}` : 'video-gen.dealerversal.com');
 
     logger.info(`[Restart] Project completed & browser closed. Scheduling server restart in ${delayMs / 1000}s (PM2 App: "${appName}")...`);
     console.log(`\n🔄 [Server Restart] Scheduled in ${delayMs / 1000} seconds...`);
 
-    setTimeout(() => {
+    pendingRestartTimer = setTimeout(() => {
+        pendingRestartTimer = null;
+
+        if (typeof shouldProceedFn === 'function' && !shouldProceedFn()) {
+            logger.info('[Restart] Skipping scheduled restart — active or queued jobs detected.');
+            console.log('ℹ️  [Server Restart] Skipped — new job is active/queued.');
+            return;
+        }
+
         logger.info(`[Restart] Initiating server restart now...`);
         console.log(`🔄 [Server Restart] Initiating server restart now...`);
 
@@ -49,6 +73,10 @@ export function triggerServerRestart(delayMs = 3000) {
             const enableExit = process.env.ENABLE_LOCAL_RESTART === 'true' || isPM2;
             if (enableExit) {
                 setTimeout(() => {
+                    if (typeof shouldProceedFn === 'function' && !shouldProceedFn()) {
+                        logger.info('[Restart] Aborting process exit — active or queued jobs detected.');
+                        return;
+                    }
                     logger.info('[Restart] Exiting process cleanly for supervisor restart...');
                     process.exit(0);
                 }, 1000);
