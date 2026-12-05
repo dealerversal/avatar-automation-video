@@ -460,6 +460,8 @@ export class GoogleFxFlowTool extends BaseTool {
         let page = null;
         let result = null;
         let totalMs = 0;
+        this._avatarAttachedInProject = false;
+        this._lastAvatarName = effectiveAvatarName;
 
         try {
             // ── Scene 2+ OR Retry: Reuse shared project page if available ──────────────────
@@ -480,44 +482,72 @@ export class GoogleFxFlowTool extends BaseTool {
                     await this._clickExpandButton(page);
                     await page.waitForTimeout(600);
 
-                    if (sceneNumber > 1) {
-                        // Step 1: Upload and attach the LAST FRAME of the previous scene [STEP 1/2]
-                        const frameToAttach = previousSceneLastFrameUrl || lastExtractedFramePath || lastExtractedFrameUrl || effectiveMediaUrl;
-                        console.log(`\n🖼️ [Scene ${sceneNumber}] [STEP 1/2] Attaching last frame of previous scene to prompt bar: ${frameToAttach}...`);
-                        if (frameToAttach) {
-                            await this._uploadMediaFromUrl(page, frameToAttach, itemId);
-                            console.log(`      ✅ [Scene ${sceneNumber}] Attached previous scene last frame to prompt bar!`);
-                        } else {
-                            console.warn(`      ⚠️ No last frame found for scene ${sceneNumber}!`);
-                        }
-                    } else if (effectiveMediaUrl) {
-                        // Scene 1 retry: ensure reference media is in prompt bar
-                        const hasChip = await page.evaluate(() => {
-                            return Array.from(document.querySelectorAll('button.chip-container, button[class*="chip-container"]')).some(el => el.offsetWidth > 0);
-                        });
-                        if (!hasChip) {
-                            console.log(`\n🖼️ [Scene 1 Retry] Attaching reference storyboard image to prompt bar: ${effectiveMediaUrl}...`);
-                            await this._uploadMediaFromUrl(page, effectiveMediaUrl, itemId);
+                    const frameToAttach = sceneNumber > 1
+                        ? (previousSceneLastFrameUrl || lastExtractedFrameUrl || lastExtractedFramePath || effectiveMediaUrl)
+                        : effectiveMediaUrl;
+                    const MAX_REUSE_ATTACH_RETRIES = 2;
+
+                    for (let attachAttempt = 1; attachAttempt <= MAX_REUSE_ATTACH_RETRIES + 1; attachAttempt++) {
+                        try {
+                            if (attachAttempt > 1) {
+                                console.log(`\n[REUSE ATTACH RETRY ${attachAttempt - 1}/${MAX_REUSE_ATTACH_RETRIES}] 🔄 Re-verifying image + avatar attachments...`);
+                                try { await page.keyboard.press('Escape'); } catch {}
+                                await page.waitForTimeout(1500);
+                                await this._clickExpandButton(page);
+                                await page.waitForTimeout(600);
+                            }
+
+                            const barBefore = await this._checkPromptBarAttachments(page, effectiveAvatarName);
+                            console.log(`      🔎 [Scene ${sceneNumber}] Pre-attach prompt bar: total=${barBefore.totalCount}, hasAvatar=${barBefore.hasAvatar}, hasImage=${barBefore.hasImage}`);
+
+                            // Step 1: Upload and attach reference image (always attach last frame on Scene 2+; on Scene 1 retry attach if image missing)
+                            if (frameToAttach) {
+                                if (sceneNumber > 1 || !barBefore.hasImage) {
+                                    const imgLabel = sceneNumber > 1 ? 'last frame of previous scene' : 'reference storyboard image';
+                                    console.log(`\n🖼️ [Scene ${sceneNumber}] [STEP 1/2] Attaching ${imgLabel} to prompt bar: ${frameToAttach}...`);
+                                    await this._uploadMediaFromUrl(page, frameToAttach, itemId);
+                                    console.log(`      ✅ [Scene ${sceneNumber}] Attached ${imgLabel} to prompt bar!`);
+                                } else {
+                                    console.log(`      ✅ [Scene ${sceneNumber}] Reference image ALREADY in prompt bar.`);
+                                }
+                            } else if (sceneNumber > 1) {
+                                console.warn(`      ⚠️ No last frame found for scene ${sceneNumber}!`);
+                            }
+
+                            // Step 2: Ensure Avatar ("me") is explicitly attached to prompt bar alongside reference image [STEP 2/2]
+                            const barStatus = await this._checkPromptBarAttachments(page, effectiveAvatarName);
+                            console.log(`      🔎 [Scene ${sceneNumber}] Prompt bar status after image: total=${barStatus.totalCount}, hasAvatar=${barStatus.hasAvatar}, hasImage=${barStatus.hasImage}`);
+
+                            if (barStatus.hasAvatar) {
+                                console.log(`      ✅ [Scene ${sceneNumber}] Avatar "${effectiveAvatarName}" ALREADY in prompt bar.`);
+                            } else if (effectiveAvatarName) {
+                                this._lastAvatarName = effectiveAvatarName;
+                                console.log(`\n👤 [Scene ${sceneNumber}] [STEP 2/2] Adding Avatar "${effectiveAvatarName}" to prompt bar...`);
+                                await this._clickExpandButton(page);
+                                await page.waitForTimeout(500);
+                                await this._addAvatarToPrompt(page, effectiveAvatarName);
+                            }
+
+                            // Step 3: Mandatory final confirmation (Image + Avatar both present)
+                            const finalBarStatus = await this._checkPromptBarAttachments(page, effectiveAvatarName);
+                            const needsImage = Boolean(frameToAttach);
+                            const needsAvatar = Boolean(effectiveAvatarName);
+                            const expectedMinChips = (needsImage ? 1 : 0) + (needsAvatar ? 1 : 0);
+
+                            if ((needsImage && !finalBarStatus.hasImage) || (needsAvatar && !finalBarStatus.hasAvatar) || finalBarStatus.totalCount < expectedMinChips) {
+                                throw new Error(`[GoogleFX] ❌ Attachment check failed on Scene ${sceneNumber}: total=${finalBarStatus.totalCount}, hasAvatar=${finalBarStatus.hasAvatar}, hasImage=${finalBarStatus.hasImage}`);
+                            }
+
+                            console.log(`      ✅ [Scene ${sceneNumber}] Ready to generate: Image=${finalBarStatus.hasImage} + Avatar="${effectiveAvatarName}" (${finalBarStatus.hasAvatar}) confirmed in prompt bar (chips: ${finalBarStatus.totalCount}).`);
+                            break;
+                        } catch (attachErr) {
+                            if (attachAttempt > MAX_REUSE_ATTACH_RETRIES) {
+                                throw attachErr;
+                            }
+                            console.warn(`      ⚠️ [Scene ${sceneNumber}] Attachment attempt ${attachAttempt} failed: ${attachErr.message}`);
+                            await page.waitForTimeout(2000);
                         }
                     }
-
-                    // Step 2: Ensure Avatar ("me") is explicitly attached to prompt bar alongside reference image [STEP 2/2]
-                    const barStatus = await this._checkPromptBarAttachments(page);
-                    console.log(`      🔎 [Scene ${sceneNumber}] Prompt bar status: total=${barStatus.totalCount}, hasAvatar=${barStatus.hasAvatar}, hasImage=${barStatus.hasImage}`);
-
-                    if (barStatus.hasAvatar) {
-                        console.log(`      ✅ [Scene ${sceneNumber}] Avatar "${effectiveAvatarName}" ALREADY in prompt bar.`);
-                    } else if (effectiveAvatarName) {
-                        this._lastAvatarName = effectiveAvatarName;
-                        console.log(`\n👤 [Scene ${sceneNumber}] [STEP 2/2] Adding Avatar "${effectiveAvatarName}" to prompt bar...`);
-                        await this._clickExpandButton(page);
-                        await page.waitForTimeout(500);
-                        await this._addAvatarToPrompt(page, effectiveAvatarName);
-                    }
-
-                    // Step 3: Final confirmation (1 Avatar + 1 Image)
-                    const finalBarStatus = await this._checkPromptBarAttachments(page);
-                    console.log(`      ✅ [Scene ${sceneNumber}] Ready to generate: 1 Image + 1 Avatar confirmed in prompt bar (chips: ${finalBarStatus.totalCount}).`);
 
                     // Step 4: Submit Scene prompt — preserve full cleanPrompt with exact verbatim voiceover script
                     const scenePrompt = cleanPrompt;
@@ -696,12 +726,18 @@ export class GoogleFxFlowTool extends BaseTool {
 
                             // ── MANDATORY POST-CALL VERIFICATION ──────────────────────────────────
                             console.log(`      🔎 [POST-AVATAR CHECK] Performing final prompt bar verification...`);
-                            const barCheck = await this._checkPromptBarAttachments(page);
+                            const barCheck = await this._checkPromptBarAttachments(page, effectiveAvatarName);
                             console.log(`      ✅ [POST-AVATAR CHECK] Prompt bar attachments: total=${barCheck.totalCount}, hasAvatar=${barCheck.hasAvatar}, hasImage=${barCheck.hasImage}`);
-                            if (effectiveMediaUrl && barCheck.totalCount < 2 && !this._avatarAttachedInProject) {
-                                throw new Error(`[GoogleFX] ❌ MANDATORY CHECK FAILED: Both Storyboard image and Avatar "${effectiveAvatarName}" must be attached (found ${barCheck.totalCount} chips).`);
+                            const needsImage = Boolean(mediaToUpload);
+                            const needsAvatar = Boolean(effectiveAvatarName);
+                            if ((needsImage && !barCheck.hasImage) || (needsAvatar && !barCheck.hasAvatar)) {
+                                if (needsImage && !barCheck.hasImage) {
+                                    // Force re-attachment on next uploadAttempt if image chip was lost
+                                    mediaUploadedInThisProject = false;
+                                }
+                                throw new Error(`[GoogleFX] ❌ MANDATORY CHECK FAILED: image=${barCheck.hasImage} (need=${needsImage}), avatar=${barCheck.hasAvatar} (need=${needsAvatar}), total=${barCheck.totalCount}.`);
                             }
-                            console.log(`      ✅ [POST-AVATAR CHECK] Exactly 1 Storyboard image + 1 Avatar "${effectiveAvatarName}" ready in prompt bar — proceeding.`);
+                            console.log(`      ✅ [POST-AVATAR CHECK] Reference image + Avatar "${effectiveAvatarName}" confirmed in prompt bar — proceeding.`);
                             // ─────────────────────────────────────────────────────────────────────
 
                             // Success — break out of retry loop
@@ -2120,7 +2156,8 @@ export class GoogleFxFlowTool extends BaseTool {
                 }
 
                 // ── PHASE 2: Select uploaded asset in Images tab & click "Add to prompt" ──
-                console.log(`      📂 Phase 2: Selecting uploaded asset in Images tab and adding to prompt bar...`);
+                console.log(`      📂 Phase 2: Selecting uploaded asset (${targetFilename}) in Images tab and adding to prompt bar...`);
+                const beforeBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
                 let phase2Success = false;
                 for (let attempt = 1; attempt <= 5 && !phase2Success; attempt++) {
                     // 1. Ensure popover/drawer is open
@@ -2131,15 +2168,14 @@ export class GoogleFxFlowTool extends BaseTool {
                     await this._switchMediaTab(page, 'Images');
                     await page.waitForTimeout(1000);
 
-                    // 3. Click the uploaded image item
+                    // 3. Click the newly uploaded image item (strictly prioritize exact filename match first, else newest item[0])
                     const selectedItem = await page.evaluate((fname) => {
                         const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                         const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
                         const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
-                        const match = items.find(b => {
-                            const txt = (b.innerText || '').toLowerCase();
-                            return (txt.includes(fname.toLowerCase()) || txt.includes('storyboard') || txt.includes('upload_ref')) && !txt.includes('uploading');
-                        }) || items[0];
+                        const nonUploading = items.filter(b => !(b.innerText || '').toLowerCase().includes('uploading'));
+                        const exactMatch = nonUploading.find(b => (b.innerText || '').toLowerCase().includes(fname.toLowerCase()));
+                        const match = exactMatch || nonUploading[0] || items[0];
 
                         if (match) {
                             match.click();
@@ -2153,8 +2189,8 @@ export class GoogleFxFlowTool extends BaseTool {
                         await page.waitForTimeout(1000);
                     }
 
-                    // 4. Click "Add to prompt" button
-                    const addClicked = await page.evaluate(() => {
+                    // 4. Click "Add to prompt" button (DOM click + mouse fallback)
+                    let addClicked = await page.evaluate(() => {
                         const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                         const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
                             if (!isVisible(b)) return false;
@@ -2162,35 +2198,63 @@ export class GoogleFxFlowTool extends BaseTool {
                             return txt === 'add to prompt' || txt.includes('add to prompt');
                         });
                         if (btn) {
+                            btn.scrollIntoView({ block: 'center' });
                             btn.click();
                             return true;
                         }
                         return false;
                     });
 
+                    if (!addClicked) {
+                        // Retry click once after brief settle in case selection animation was still opening detail view
+                        await page.waitForTimeout(600);
+                        const addCoords = await page.evaluate(() => {
+                            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                            const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
+                                if (!isVisible(b)) return false;
+                                const txt = (b.innerText || '').trim().toLowerCase();
+                                return txt === 'add to prompt' || txt.includes('add to prompt');
+                            });
+                            if (!btn) return null;
+                            const r = btn.getBoundingClientRect();
+                            return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+                        });
+                        if (addCoords) {
+                            await page.mouse.click(addCoords.cx, addCoords.cy);
+                            addClicked = true;
+                        }
+                    }
+
                     if (addClicked) {
                         console.log(`      🖱️ Clicked "Add to prompt" button for uploaded image!`);
                         await page.waitForTimeout(1500);
+                    } else {
+                        console.warn(`      ⚠️ "Add to prompt" button not found for uploaded image (attempt ${attempt}/5)`);
                     }
 
                     // Close popover
                     await page.keyboard.press('Escape');
                     await page.waitForTimeout(1000);
 
-                    // 5. Verify chip in prompt bar
-                    const hasChip = await page.evaluate(() => {
-                        const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                        const chips = Array.from(document.querySelectorAll('button.chip-container, button[class*="chip-container"]')).filter(isVisible);
-                        return chips.length >= 1;
-                    });
+                    // 5. Verify an image chip was actually added (do NOT confuse pre-existing avatar chip with image chip)
+                    const afterBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
+                    const imageAdded = addClicked && (
+                        afterBar.imageCount > beforeBar.imageCount ||
+                        (beforeBar.imageCount === 0 && afterBar.hasImage) ||
+                        afterBar.totalCount > beforeBar.totalCount
+                    );
 
-                    if (hasChip) {
-                        console.log(`      ✅ Uploaded storyboard chip confirmed attached in prompt bar!`);
+                    if (imageAdded) {
+                        console.log(`      ✅ Uploaded reference image chip confirmed attached in prompt bar (images: ${beforeBar.imageCount} -> ${afterBar.imageCount}, total: ${afterBar.totalCount})!`);
                         phase2Success = true;
                         break;
                     }
 
                     await page.waitForTimeout(1000);
+                }
+
+                if (!phase2Success) {
+                    throw new Error(`Uploaded image (${targetFilename}) could not be attached to prompt bar via "Add to prompt" after 5 attempts.`);
                 }
 
                 uploaded = true;
@@ -2274,8 +2338,9 @@ export class GoogleFxFlowTool extends BaseTool {
      * Returns { totalCount, hasAvatar, hasImage }
      * Desired state: exactly 1 Avatar and 1 Image!
      */
-    async _checkPromptBarAttachments(page) {
-        return await page.evaluate(() => {
+    async _checkPromptBarAttachments(page, avatarName = 'me') {
+        const targetAvatar = String(avatarName || 'me').trim().toLowerCase();
+        return await page.evaluate((avatarLower) => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
             const promptArea = Array.from(document.querySelectorAll('[role="textbox"], [contenteditable="true"], textarea'))
                 .find(el => isVisible(el) && el.getBoundingClientRect().left > window.innerWidth * 0.4);
@@ -2307,106 +2372,179 @@ export class GoogleFxFlowTool extends BaseTool {
                 }
             }
 
-            let hasAvatar = false;
-            let hasImage = false;
+            let avatarCount = 0;
+            let imageCount = 0;
 
             for (const chip of chips) {
-                const txt = (chip.innerText || chip.textContent || chip.getAttribute('aria-label') || '').toLowerCase();
-                const src = (chip.querySelector('img')?.getAttribute('src') || (chip.tagName === 'IMG' ? chip.getAttribute('src') : '') || '').toLowerCase();
+                const imgEl = chip.tagName === 'IMG' ? chip : chip.querySelector('img');
+                const txt = (
+                    chip.innerText ||
+                    chip.textContent ||
+                    chip.getAttribute('aria-label') ||
+                    imgEl?.getAttribute('alt') ||
+                    ''
+                ).toLowerCase();
+                const src = (imgEl?.getAttribute('src') || '').toLowerCase();
+                // Use word-boundary matching so filenames like "last_frame" do NOT match "me"
+                const words = txt.split(/[^a-z0-9]+/).filter(Boolean);
+                const isAvatar =
+                    txt.includes('avatar') ||
+                    src.includes('avatar') ||
+                    words.includes(avatarLower) ||
+                    (avatarLower === 'me' && words.includes('me'));
 
-                if (txt.includes('avatar') || txt.includes('me') || src.includes('avatar')) {
-                    hasAvatar = true;
+                if (isAvatar) {
+                    avatarCount++;
                 } else {
-                    hasImage = true;
+                    imageCount++;
                 }
             }
 
             return {
                 totalCount: chips.length,
-                hasAvatar,
-                hasImage,
+                avatarCount,
+                imageCount,
+                hasAvatar: avatarCount > 0,
+                hasImage: imageCount > 0,
             };
-        });
+        }, targetAvatar);
     }
 
     /**
      * Opens media panel, navigates to "Avatar" tab, selects the avatar card, clicks "Add to Prompt".
-     * Checks first if avatar is already attached to avoid unselecting or repeating selection.
+     * Checks first if avatar is already attached, and verifies the chip actually appeared afterwards.
      */
     async _addAvatarToPrompt(page, avatarName = 'me') {
         const targetAvatar = (avatarName && String(avatarName).trim()) || 'me';
 
         // 1. Check if Avatar is ALREADY attached in prompt bar
-        const status = await this._checkPromptBarAttachments(page);
-        if (status.hasAvatar) {
+        const initialStatus = await this._checkPromptBarAttachments(page, targetAvatar);
+        if (initialStatus.hasAvatar) {
+            this._avatarAttachedInProject = true;
             console.log(`      ✅ Avatar "${targetAvatar}" is ALREADY present in prompt bar — skipping selection.`);
             return;
         }
 
         console.log(`\n[Avatar] 👤 Adding Avatar "${targetAvatar}" to prompt (REQUIRED)...`);
 
-        // Step 1: Open Media Drawer
-        await this._openMediaPanel(page);
-        await page.waitForTimeout(800);
-
-        // Step 2: Switch strictly to "Avatars" tab in the popover
-        await this._switchMediaTab(page, 'Avatars');
-        await page.waitForTimeout(1000);
-
-        // Step 3: Ensure Avatar "Me" is selected and "Add to prompt" is clicked
-        const addClicked = await page.evaluate((targetName) => {
-            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-            const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
-
-            // Check if "Add to prompt" is ALREADY visible (Me is preselected)
-            let btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                if (!isVisible(b)) return false;
-                const txt = (b.innerText || '').trim().toLowerCase();
-                return txt === 'add to prompt' || txt.includes('add to prompt');
-            });
-
-            if (btn) {
-                btn.click();
-                return 'clicked_direct';
+        let attached = false;
+        for (let attempt = 1; attempt <= 3 && !attached; attempt++) {
+            if (attempt > 1) {
+                console.warn(`      🔄 Retrying avatar attachment (${attempt}/3)...`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                await page.waitForTimeout(800);
             }
 
-            // If not showing, click the Me card
-            const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
-            const me = items.find(it => {
-                const txt = (it.innerText || '').toLowerCase();
-                return !txt.includes('rename') && (txt.includes('me') || txt.includes('avatar'));
-            }) || items[0];
-
-            if (me) {
-                me.click();
-                return 'clicked_item';
+            const beforeAttach = await this._checkPromptBarAttachments(page, targetAvatar);
+            if (beforeAttach.hasAvatar) {
+                attached = true;
+                break;
             }
-            return 'not_found';
-        }, targetAvatar);
 
-        console.log(`      📌 Avatar action: "${addClicked}"`);
-        await page.waitForTimeout(1000);
+            // Step 1: Open Media Drawer
+            const panelOpened = await this._openMediaPanel(page);
+            if (!panelOpened) {
+                console.warn(`      ⚠️ Could not open media panel for Avatar (attempt ${attempt}/3)`);
+                continue;
+            }
+            await page.waitForTimeout(800);
 
-        if (addClicked === 'clicked_item') {
-            await page.evaluate(() => {
+            // Step 2: Switch strictly to "Avatars" tab in the popover
+            await this._switchMediaTab(page, 'Avatars');
+            await page.waitForTimeout(1000);
+
+            // Step 3: Ensure Avatar card is selected and "Add to prompt" is clicked
+            const addClicked = await page.evaluate((targetName) => {
                 const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
+                const targetLower = String(targetName || 'me').toLowerCase();
+
+                // Check if "Add to prompt" is ALREADY visible (avatar preselected)
                 const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
                     if (!isVisible(b)) return false;
                     const txt = (b.innerText || '').trim().toLowerCase();
                     return txt === 'add to prompt' || txt.includes('add to prompt');
                 });
-                if (btn) btn.click();
-            });
-            await page.waitForTimeout(1500);
+
+                if (btn) {
+                    btn.scrollIntoView({ block: 'center' });
+                    btn.click();
+                    return 'clicked_direct';
+                }
+
+                // If not showing, click the matching Avatar card
+                const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
+                const me = items.find(it => {
+                    const txt = (it.innerText || '').toLowerCase();
+                    const words = txt.split(/[^a-z0-9]+/).filter(Boolean);
+                    return !txt.includes('rename') && (words.includes(targetLower) || txt.includes('avatar'));
+                }) || items[0];
+
+                if (me) {
+                    me.click();
+                    return 'clicked_item';
+                }
+                return 'not_found';
+            }, targetAvatar);
+
+            console.log(`      📌 Avatar action: "${addClicked}"`);
+            await page.waitForTimeout(1000);
+
+            if (addClicked === 'clicked_item') {
+                const detailClicked = await page.evaluate(() => {
+                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                    const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
+                        if (!isVisible(b)) return false;
+                        const txt = (b.innerText || '').trim().toLowerCase();
+                        return txt === 'add to prompt' || txt.includes('add to prompt');
+                    });
+                    if (btn) {
+                        btn.scrollIntoView({ block: 'center' });
+                        btn.click();
+                        return true;
+                    }
+                    return false;
+                });
+                if (!detailClicked) {
+                    await page.waitForTimeout(600);
+                    const addCoords = await page.evaluate(() => {
+                        const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                        const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
+                            if (!isVisible(b)) return false;
+                            const txt = (b.innerText || '').trim().toLowerCase();
+                            return txt === 'add to prompt' || txt.includes('add to prompt');
+                        });
+                        if (!btn) return null;
+                        const r = btn.getBoundingClientRect();
+                        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+                    });
+                    if (addCoords) {
+                        await page.mouse.click(addCoords.cx, addCoords.cy);
+                    }
+                }
+                await page.waitForTimeout(1500);
+            }
+
+            // Close popover
+            await page.keyboard.press('Escape');
+            await page.waitForTimeout(1000);
+
+            // Verify chip actually appeared in prompt bar
+            const afterAttach = await this._checkPromptBarAttachments(page, targetAvatar);
+            if (afterAttach.hasAvatar || afterAttach.totalCount > beforeAttach.totalCount) {
+                attached = true;
+                break;
+            }
+            console.warn(`      ⚠️ Avatar "${targetAvatar}" chip not confirmed in prompt bar yet (before=${beforeAttach.totalCount}, after=${afterAttach.totalCount}, hasAvatar=${afterAttach.hasAvatar})`);
         }
 
-        // Close popover
-        await page.keyboard.press('Escape');
-        await page.waitForTimeout(1000);
+        if (!attached) {
+            throw new Error(`[GoogleFX] ❌ Failed to attach Avatar "${targetAvatar}" to prompt bar after 3 attempts.`);
+        }
 
         this._avatarAttachedInProject = true;
-        console.log(`      ✨ SUCCESS: Avatar ("${targetAvatar}") attached to prompt bar (1 avatar + 1 image ready)!`);
-        await page.waitForTimeout(1000);
+        console.log(`      ✨ SUCCESS: Avatar ("${targetAvatar}") confirmed in prompt bar!`);
+        await page.waitForTimeout(800);
     }
 
     async _logChatReplies(page, context = 'Chat') {
