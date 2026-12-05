@@ -3675,10 +3675,10 @@ export class GoogleFxFlowTool extends BaseTool {
                         resultData.localVideoPath = resultData.downloadPath;
                     }
 
-                    // 2. Extract last frame from video using FFmpeg
+                    // 2. Extract last frame from video using FFmpeg (0.2s before EOF to match backend consistency checker)
                     const lastFrameFilename = `${itemId || 'flow'}_last_frame_${Date.now()}.png`;
                     const lastFrameLocalPath = path.join(downloadDir, lastFrameFilename);
-                    execSync(`ffmpeg -y -sseof -0.5 -i "${resultData.downloadPath}" -frames:v 1 -q:v 2 "${lastFrameLocalPath}"`, { stdio: 'pipe' });
+                    execSync(`ffmpeg -y -sseof -0.2 -i "${resultData.downloadPath}" -frames:v 1 -q:v 2 "${lastFrameLocalPath}"`, { stdio: 'pipe' });
                     console.log(`      📸 [FFmpeg] Extracted last frame: ${lastFrameLocalPath}`);
                     resultData.lastFramePath = lastFrameLocalPath;
 
