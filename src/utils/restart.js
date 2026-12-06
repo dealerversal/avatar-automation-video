@@ -23,22 +23,36 @@ export function cancelScheduledRestart() {
  *
  * @param {number} delayMs Delay in milliseconds before triggering restart (default: 3000)
  * @param {() => boolean} [shouldProceedFn] Optional guard evaluated right before restarting
+ * @param {() => Promise<void>|void} [beforeRestartFn] Optional async cleanup hook (e.g. closeSharedContext)
  */
-export function triggerServerRestart(delayMs = 3000, shouldProceedFn = null) {
+export function triggerServerRestart(delayMs = 3000, shouldProceedFn = null, beforeRestartFn = null) {
     cancelScheduledRestart();
 
     const appName = process.env.PM2_APP_NAME ||
         (process.env.INSTANCE_ID ? `avatar-inst-${process.env.INSTANCE_ID}` : 'video-gen.dealerversal.com');
 
-    logger.info(`[Restart] Project completed & browser closed. Scheduling server restart in ${delayMs / 1000}s (PM2 App: "${appName}")...`);
-    console.log(`\n🔄 [Server Restart] Scheduled in ${delayMs / 1000} seconds...`);
+    logger.info(`[Restart] Scheduling server restart in ${Math.round(delayMs / 1000)}s (PM2 App: "${appName}")...`);
+    console.log(`\n🔄 [Server Restart] Scheduled in ${Math.round(delayMs / 1000)} seconds...`);
 
-    pendingRestartTimer = setTimeout(() => {
+    pendingRestartTimer = setTimeout(async () => {
         pendingRestartTimer = null;
 
         if (typeof shouldProceedFn === 'function' && !shouldProceedFn()) {
             logger.info('[Restart] Skipping scheduled restart — active or queued jobs detected.');
             console.log('ℹ️  [Server Restart] Skipped — new job is active/queued.');
+            return;
+        }
+
+        if (typeof beforeRestartFn === 'function') {
+            try {
+                await beforeRestartFn();
+            } catch (cleanErr) {
+                logger.warn(`[Restart] beforeRestart cleanup warning: ${cleanErr.message}`);
+            }
+        }
+
+        if (typeof shouldProceedFn === 'function' && !shouldProceedFn()) {
+            logger.info('[Restart] Aborting restart after cleanup — active or queued jobs detected.');
             return;
         }
 

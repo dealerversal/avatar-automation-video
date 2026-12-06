@@ -43,6 +43,7 @@ class GenerationQueue {
         const totalScenes = currentJobData.totalScenes || 1;
         const previousSceneLastFrameUrl = currentJobData.previousSceneLastFrameUrl || null;
         const isFirstScene = currentJobData.isFirstScene !== false && sceneNumber === 1;
+        const sessionId = currentJobData.sessionId || null;
 
         console.log('\n' + '═'.repeat(60));
         console.log(`⚙️  [Queue Worker] Processing Scene Creation Job: ${itemId}`);
@@ -71,7 +72,7 @@ class GenerationQueue {
 
             // Get automation tool
             const tool = registry.getTool('google_fx_flow');
-            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene });
+            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene, sessionId });
 
             const durationMs = Date.now() - startTime;
             const isVideoType = type === 'video' || type === 'avatar_video';
@@ -118,13 +119,25 @@ class GenerationQueue {
             logger.info(`[Queue] Job ${itemId} completed successfully in ${durationMs}ms.`);
             console.log(`✅ [Queue Worker] Job ${itemId} COMPLETED in ${durationMs}ms`);
 
-            // Only trigger restart on the final scene of the project or single-scene jobs
+            // IMPORTANT: NEVER restart immediately after the last scene finishes!
+            // Backend runs Vision Consistency QA AFTER this scene returns — if QA fails on the last scene,
+            // backend must retry inside this EXACT SAME open Google Flow project without browser/server restart.
+            // Backend explicitly calls POST /api/fx-flow/finalize-session once all scenes pass consistency QA.
+            // Keep only a generous safety idle fallback timer (default 10 minutes) in case the caller disconnects.
+            const idleFallbackMs = Math.max(60000, parseInt(process.env.AVATAR_IDLE_FINALIZE_TIMEOUT_MS || '600000', 10) || 600000);
             const isLastScene = sceneNumber >= totalScenes;
             if (isLastScene) {
-                // Schedule server restart (PM2 on VPS / node --watch locally) 3s after browser closed & DB updated
-                triggerServerRestart(3000, () => !this.isProcessing && this.queue.length === 0);
+                console.log(`📌 [Queue Worker] Final scene ${sceneNumber}/${totalScenes} finished. Keeping browser & Flow project OPEN for backend consistency QA (will restart ONLY after /api/fx-flow/finalize-session or ${Math.round(idleFallbackMs / 60000)}m idle timeout).`);
+                triggerServerRestart(
+                    idleFallbackMs,
+                    () => !this.isProcessing && this.queue.length === 0,
+                    async () => {
+                        console.log(`⏱️ [Queue Worker] Idle safety timeout reached — closing browser before restart...`);
+                        await closeSharedContext();
+                    }
+                );
             } else {
-                console.log(`📌 [Queue Worker] Scene ${sceneNumber}/${totalScenes} finished. Keeping server and session active for next scene.`);
+                console.log(`📌 [Queue Worker] Scene ${sceneNumber}/${totalScenes} finished. Keeping server and Flow project session active for consistency QA & next scene.`);
             }
         } catch (err) {
             const durationMs = Date.now() - startTime;
@@ -195,9 +208,31 @@ class GenerationQueue {
                     }
                 );
 
-                // Close dead context on permanent failure and schedule restart only if idle
-                await closeSharedContext();
-                triggerServerRestart(3000, () => !this.isProcessing && this.queue.length === 0);
+                const errMsgLower = (err.message || '').toLowerCase();
+                const isBrowserDead =
+                    errMsgLower.includes('target page, context or browser has been closed') ||
+                    errMsgLower.includes('target closed') ||
+                    errMsgLower.includes('browser has been closed') ||
+                    errMsgLower.includes('context has been closed') ||
+                    errMsgLower.includes('session closed') ||
+                    errMsgLower.includes('page has been closed') ||
+                    errMsgLower.includes('protocol error') ||
+                    errMsgLower.includes('crashed');
+
+                if (isBrowserDead) {
+                    console.log(`🔄 [Queue Worker] Browser context is dead on permanent failure — closing broken context.`);
+                    await closeSharedContext();
+                } else {
+                    console.log(`♻️ [Queue Worker] Preserving healthy Flow project session after internal retries so backend's outer scene retry can reuse the SAME project (waiting for finalize-session or idle timeout).`);
+                }
+
+                // Safety idle fallback timer (default 10m) — cancelled immediately if backend submits outer retry
+                const idleFallbackMs = Math.max(60000, parseInt(process.env.AVATAR_IDLE_FINALIZE_TIMEOUT_MS || '600000', 10) || 600000);
+                triggerServerRestart(
+                    idleFallbackMs,
+                    () => !this.isProcessing && this.queue.length === 0,
+                    async () => { await closeSharedContext(); }
+                );
             }
         } finally {
             this.isProcessing = false;
@@ -257,6 +292,7 @@ class GenerationQueue {
                     totalScenes: job.totalScenes || 1,
                     previousSceneLastFrameUrl: job.previousSceneLastFrameUrl || null,
                     isFirstScene: job.isFirstScene !== false && (job.sceneNumber || 1) === 1,
+                    sessionId: job.sessionId || null,
                     retryCount: job.retryCount || 0,
                 };
 

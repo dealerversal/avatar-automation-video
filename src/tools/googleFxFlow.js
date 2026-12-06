@@ -20,6 +20,7 @@ const GOOGLE_FX_URL = 'https://flow.google.com/';
 let sharedContext = null;
 let isInitializing = false;
 let sharedProjectPage = null;
+let activeProjectSessionId = null;
 let lastExtractedFramePath = null;
 let lastExtractedFrameUrl = null;
 let lastUploadedStoryboardFilename = null;
@@ -42,6 +43,7 @@ export function isTargetClosedError(err) {
 
 export async function closeSharedContext() {
     sharedProjectPage = null;
+    activeProjectSessionId = null;
     lastUploadedStoryboardFilename = null;
     lastUploadedStoryboardUrl = null;
     await generationStreamManager.clearContext().catch(() => {});
@@ -421,10 +423,22 @@ export class GoogleFxFlowTool extends BaseTool {
         return str;
     }
 
-    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, isFirstScene = true }) {
+    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, isFirstScene = true, sessionId = null }) {
         let cleanPrompt = this._cleanPromptText(prompt);
         const cleanFallbackFullPrompt = fallbackFullPrompt ? this._cleanPromptText(fallbackFullPrompt) : null;
         const effectiveMediaUrl = mediaUrl || imageUrl || null;
+        const effectiveSessionId = sessionId ? String(sessionId).trim() : null;
+        const isDifferentSession = Boolean(effectiveSessionId && activeProjectSessionId && effectiveSessionId !== activeProjectSessionId);
+        if (isDifferentSession) {
+            console.log(`\n🆕 [NEW SESSION] Session changed (${activeProjectSessionId} → ${effectiveSessionId}) — resetting previous project session state for a fresh Flow project.`);
+            if (sharedProjectPage && !sharedProjectPage.isClosed()) {
+                try { await sharedProjectPage.close(); } catch {}
+            }
+            sharedProjectPage = null;
+            activeProjectSessionId = null;
+            lastUploadedStoryboardFilename = null;
+            lastUploadedStoryboardUrl = null;
+        }
         const effectiveStoryboardUrl = storyboardUrl || (sceneNumber === 1 ? effectiveMediaUrl : lastUploadedStoryboardUrl) || null;
         const effectiveAvatarName = (avatarName && String(avatarName).trim()) || 'me';
         const actualGenType = type === 'avatar_video' ? 'video' : type;
@@ -532,10 +546,12 @@ export class GoogleFxFlowTool extends BaseTool {
         generationStreamManager.setActiveJob(itemId);
 
         try {
-            // ── Scene 2+ OR Retry: Reuse shared project page if available ──────────────────
+            // ── Reuse shared project page for Scene 2+ OR same-session retries (including Scene 1/last-scene consistency retries!) ──
             let canReuseProjectPage = false;
             try {
-                canReuseProjectPage = Boolean(sharedProjectPage && !sharedProjectPage.isClosed() && sharedProjectPage.url().includes('/project/'));
+                const hasOpenProject = Boolean(sharedProjectPage && !sharedProjectPage.isClosed() && sharedProjectPage.url().includes('/project/'));
+                const isSameSessionOrFollowup = !effectiveSessionId || !activeProjectSessionId || effectiveSessionId === activeProjectSessionId;
+                canReuseProjectPage = hasOpenProject && isSameSessionOrFollowup && (sceneNumber > 1 || Boolean(effectiveSessionId && activeProjectSessionId === effectiveSessionId));
             } catch {
                 sharedProjectPage = null;
                 canReuseProjectPage = false;
@@ -591,7 +607,7 @@ export class GoogleFxFlowTool extends BaseTool {
                     if (sceneNumber > 1) {
                         const isAlreadyConciseNextScenePrompt =
                             cleanPrompt &&
-                            cleanPrompt.length <= 2500 &&
+                            cleanPrompt.length <= 4000 &&
                             new RegExp(`^Generate\\s+the\\s+Scene\\s+${sceneNumber}\\s+video\\s+now`, 'i').test(cleanPrompt);
                         scenePrompt = isAlreadyConciseNextScenePrompt ? cleanPrompt : nextSceneContinuationLine;
                     } else {
@@ -606,10 +622,12 @@ export class GoogleFxFlowTool extends BaseTool {
                     const allExcludedUrls = Array.from(new Set([...(postSubmitUrls || []), ...(attachmentSpec.uploadedMediaUrls || [])]));
                     result = await this._extractResult(page, type, itemId, allExcludedUrls);
 
-                    if (sceneNumber >= totalScenes && result && result.videoUrl) {
-                        sharedProjectPage = null;
-                        lastUploadedStoryboardFilename = null;
-                        lastUploadedStoryboardUrl = null;
+                    // IMPORTANT: Do NOT close or clear sharedProjectPage even on the last scene!
+                    // Keep the exact same Flow project open until backend finishes consistency QA
+                    // and explicitly calls POST /api/fx-flow/finalize-session.
+                    if (page && !page.isClosed() && page.url().includes('/project/')) {
+                        sharedProjectPage = page;
+                        if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
                     }
                 } catch (reuseErr) {
                     if (!isTargetClosedError(reuseErr)) {
@@ -831,13 +849,15 @@ export class GoogleFxFlowTool extends BaseTool {
                     console.log(`\n[8/8] ⏳ Polling for ${type} generation completion, downloading asset & saving locally...`);
                     result = await this._extractResult(page, type, itemId, allExcludedUrls);
 
-                    // Preserve last frame of scene 1 for subsequent scenes in same project
+                    // ALWAYS preserve project page & session after Scene 1 (even for 1-scene videos!)
+                    // so consistency QA retries or Scene 2+ reuse the exact same Google Flow project.
+                    sharedProjectPage = page;
+                    if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
                     if (totalScenes > 1) {
-                        console.log(`\n📸 [Scene 1/${totalScenes}] Preserving last frame for next scene...`);
+                        console.log(`\n📸 [Scene ${sceneNumber}/${totalScenes}] Preserving last frame & open Flow project for next scene / QA retry...`);
                         if (result && (result.lastFrameUrl || result.lastFramePath)) {
-                            console.log(`      ✅ Last frame ready for scene 2: ${result.lastFrameUrl || result.lastFramePath}`);
+                            console.log(`      ✅ Last frame ready for next scene: ${result.lastFrameUrl || result.lastFramePath}`);
                         }
-                        sharedProjectPage = page;
                     }
 
                     break; // SUCCESS! Break out of project attempt loop
@@ -928,33 +948,18 @@ export class GoogleFxFlowTool extends BaseTool {
         } finally {
             this._currentSceneAttachmentSpec = null;
             generationStreamManager.clearActiveJob(itemId);
-            const isCompletedSuccessfully = !!(result && (result.videoUrl || result.imageUrl));
-            const isLastScene = sceneNumber >= totalScenes;
 
-            if (isLastScene && isCompletedSuccessfully) {
-                console.log(`🎉 [GoogleFX] Generation successfully finished for all scenes!`);
-                if (config.browser.headless) {
-                    if (page && !page.isClosed()) {
-                        try {
-                            await page.close();
-                            console.log(`      🔒 Browser tab closed cleanly.`);
-                        } catch (closeErr) {}
-                    }
-                    try {
-                        await closeSharedContext();
-                    } catch (closeContextErr) {}
-                } else {
-                    console.log(`      📌 Headful mode: keeping browser open so you can view the final result.`);
-                }
-                sharedProjectPage = null;
-                lastUploadedStoryboardFilename = null;
-                lastUploadedStoryboardUrl = null;
-            } else if (page && !page.isClosed() && page.url().includes('/project/')) {
-                // ALWAYS preserve sharedProjectPage for any retries or next scenes in the SAME project
+            // NEVER close browser or discard sharedProjectPage here — even after the last scene!
+            // Backend runs Vision Consistency QA AFTER this job returns; if QA fails, backend retries
+            // the scene and MUST reuse this exact open Flow project. Browser close & server restart
+            // happen ONLY when backend explicitly calls POST /api/fx-flow/finalize-session (or after idle safety timeout).
+            if (page && !page.isClosed() && page.url().includes('/project/')) {
                 sharedProjectPage = page;
-                console.log(`      📌 [SAME PROJECT] Preserving active project editor page (${page.url()}) for retry or next scene.`);
+                if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
+                console.log(`      📌 [SAME PROJECT KEPT OPEN] Preserving active Flow project (${page.url()}) for consistency QA / retry / next scene (session: ${activeProjectSessionId || 'default'}).`);
             } else {
                 sharedProjectPage = null;
+                activeProjectSessionId = null;
                 lastUploadedStoryboardFilename = null;
                 lastUploadedStoryboardUrl = null;
                 console.log(`      ⚠️ Browser page closed or not inside a project — cleared stale project page reference.`);

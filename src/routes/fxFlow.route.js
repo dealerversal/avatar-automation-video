@@ -7,6 +7,8 @@ import { generationQueue } from '../queue/generationQueue.js';
 import { logger } from '../utils/logger.js';
 import { authenticateAuth } from '../middlewares/superAdminAuth.js';
 import { generationStreamManager } from '../services/generationStreamManager.js';
+import { closeSharedContext } from '../tools/googleFxFlow.js';
+import { triggerServerRestart } from '../utils/restart.js';
 
 // Public API endpoints for avatar video generation (used by backend-dealerversal)
 const router = Router();
@@ -42,6 +44,7 @@ const generateAvatarSchema = Joi.object({
     totalScenes: Joi.number().integer().min(1).optional().default(1),
     previousSceneLastFrameUrl: Joi.string().uri().optional().allow(null, ''),
     isFirstScene: Joi.boolean().optional().default(true),
+    sessionId: Joi.string().optional().allow(null, ''),
 }).unknown(true);
 
 /**
@@ -79,6 +82,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
     const totalScenes = value.totalScenes || 1;
     const previousSceneLastFrameUrl = value.previousSceneLastFrameUrl || null;
     const isFirstScene = value.isFirstScene !== false && sceneNumber === 1;
+    const sessionId = value.sessionId ? String(value.sessionId).trim() : null;
     const itemId = `gen_${uuidv4().replace(/-/g, '').substring(0, 12)}`;
 
     console.log('\n' + '📥 '.repeat(25));
@@ -114,6 +118,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             totalScenes,
             previousSceneLastFrameUrl,
             isFirstScene,
+            sessionId,
             status: 'pending',
             retryCount: 0,
             result: {
@@ -146,6 +151,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             totalScenes,
             previousSceneLastFrameUrl,
             isFirstScene,
+            sessionId,
             retryCount: 0,
             proxy, // forwarded to Playwright launchOptions
         });
@@ -171,6 +177,55 @@ const handleGenerateAvatarVideo = async (req, res) => {
 };
 
 router.post('/generate-avatar-video', handleGenerateAvatarVideo);
+
+/**
+ * POST /api/fx-flow/finalize-session
+ * Called by backend-dealerversal ONLY AFTER all scenes (including the last scene)
+ * have passed consistency QA (or after permanent failure with all retries exhausted).
+ * Cleanly closes the open browser & Flow project session, then schedules a server restart.
+ */
+router.post('/finalize-session', async (req, res) => {
+    const requestId = req.requestId;
+    const { sessionId = null, reason = 'consistency_passed', restart = true } = req.body || {};
+
+    try {
+        const isBusy = generationQueue.isProcessing || generationQueue.getQueueLength() > 0;
+        if (isBusy) {
+            logger.info(`[FxFlowRoute] [${requestId}] Finalize-session skipped — queue still active (processing=${generationQueue.isProcessing}, queued=${generationQueue.getQueueLength()}).`);
+            return res.json({
+                success: true,
+                finalized: false,
+                restarting: false,
+                reason: 'queue_busy',
+                request_id: requestId,
+            });
+        }
+
+        console.log(`\n🏁 [FxFlowRoute] FINALIZE SESSION RECEIVED (sessionId=${sessionId || 'default'}, reason=${reason}, restart=${restart})`);
+        logger.info(`[FxFlowRoute] [${requestId}] Finalizing session (sessionId=${sessionId || 'default'}, reason=${reason}) — closing browser & scheduling restart=${restart}`);
+
+        await closeSharedContext();
+
+        if (restart !== false) {
+            triggerServerRestart(3000, () => !generationQueue.isProcessing && generationQueue.getQueueLength() === 0);
+        }
+
+        return res.json({
+            success: true,
+            finalized: true,
+            restarting: restart !== false,
+            reason,
+            request_id: requestId,
+        });
+    } catch (err) {
+        logger.error(`[FxFlowRoute] [${requestId}] Finalize session error:`, err);
+        return res.status(500).json({
+            success: false,
+            error: err.message || 'Failed to finalize avatar session',
+            request_id: requestId,
+        });
+    }
+});
 
 /**
  * GET /api/fx-flow/live/status
