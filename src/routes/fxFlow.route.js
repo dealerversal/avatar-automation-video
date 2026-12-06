@@ -186,9 +186,34 @@ router.post('/generate-avatar-video', handleGenerateAvatarVideo);
  */
 router.post('/finalize-session', async (req, res) => {
     const requestId = req.requestId;
-    const { sessionId = null, reason = 'consistency_passed', restart = true } = req.body || {};
+    const {
+        sessionId = null,
+        sceneNumber = null,
+        totalScenes = null,
+        isLastScene = true,
+        reason = 'last_scene_consistency_passed',
+        restart = true,
+    } = req.body || {};
 
     try {
+        // Strict last-scene guard: NEVER close browser or restart on intermediate scenes!
+        const isFailureCleanup = reason === 'video_generation_failed';
+        const isIntermediateScene =
+            !isFailureCleanup &&
+            (isLastScene === false ||
+                (sceneNumber !== null && totalScenes !== null && Number(sceneNumber) < Number(totalScenes)));
+
+        if (isIntermediateScene) {
+            logger.info(`[FxFlowRoute] [${requestId}] Finalize-session ignored for intermediate scene ${sceneNumber}/${totalScenes} — browser & session stay OPEN until last scene consistency QA passes.`);
+            return res.json({
+                success: true,
+                finalized: false,
+                restarting: false,
+                reason: 'not_last_scene',
+                request_id: requestId,
+            });
+        }
+
         const isBusy = generationQueue.isProcessing || generationQueue.getQueueLength() > 0;
         if (isBusy) {
             logger.info(`[FxFlowRoute] [${requestId}] Finalize-session skipped — queue still active (processing=${generationQueue.isProcessing}, queued=${generationQueue.getQueueLength()}).`);
@@ -201,13 +226,13 @@ router.post('/finalize-session', async (req, res) => {
             });
         }
 
-        console.log(`\n🏁 [FxFlowRoute] FINALIZE SESSION RECEIVED (sessionId=${sessionId || 'default'}, reason=${reason}, restart=${restart})`);
-        logger.info(`[FxFlowRoute] [${requestId}] Finalizing session (sessionId=${sessionId || 'default'}, reason=${reason}) — closing browser & scheduling restart=${restart}`);
+        console.log(`\n🏁 [FxFlowRoute] FINALIZE SESSION RECEIVED (sessionId=${sessionId || 'default'}, scene=${sceneNumber || 'last'}/${totalScenes || 'last'}, reason=${reason}, restart=${restart})`);
+        logger.info(`[FxFlowRoute] [${requestId}] Finalizing last-scene session (sessionId=${sessionId || 'default'}, reason=${reason}) — closing browser immediately & scheduling restart=${restart}`);
 
         await closeSharedContext();
 
         if (restart !== false) {
-            triggerServerRestart(3000, () => !generationQueue.isProcessing && generationQueue.getQueueLength() === 0);
+            triggerServerRestart(2000, () => !generationQueue.isProcessing && generationQueue.getQueueLength() === 0);
         }
 
         return res.json({
