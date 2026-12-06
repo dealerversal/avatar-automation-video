@@ -52,7 +52,7 @@ app.use((req, _res, next) => {
 const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 100,
-    skip: (req) => req.path.startsWith('/session/live'),
+    skip: (req) => req.path.startsWith('/session/live') || req.path.startsWith('/fx-flow/live'),
     message: { success: false, error: 'Too many requests, please try again later.' },
     standardHeaders: true,
     legacyHeaders: false,

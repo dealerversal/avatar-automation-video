@@ -5,6 +5,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { getJobsCollection } from '../db.js';
 import { generationQueue } from '../queue/generationQueue.js';
 import { logger } from '../utils/logger.js';
+import { authenticateAuth } from '../middlewares/superAdminAuth.js';
+import { generationStreamManager } from '../services/generationStreamManager.js';
 
 // Public API endpoints for avatar video generation (used by backend-dealerversal)
 const router = Router();
@@ -159,6 +161,36 @@ const handleGenerateAvatarVideo = async (req, res) => {
 };
 
 router.post('/generate-avatar-video', handleGenerateAvatarVideo);
+
+/**
+ * GET /api/fx-flow/live/status
+ * Read-only status (+ optional frame snapshot) of active video generation browser
+ */
+router.get('/live/status', authenticateAuth, async (req, res) => {
+    try {
+        const includeFrame = req.query.includeFrame === 'true';
+        const status = await generationStreamManager.getStatusPayload(includeFrame);
+        return res.json({ success: true, ...status });
+    } catch (error) {
+        logger.error('[FxFlowRoute] Live status error:', error);
+        return res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * GET /api/fx-flow/live/stream
+ * Read-only SSE screencast stream of active video generation browser
+ */
+router.get('/live/stream', authenticateAuth, async (req, res) => {
+    try {
+        await generationStreamManager.subscribe(req, res);
+    } catch (error) {
+        logger.error('[FxFlowRoute] Live stream error:', error);
+        if (!res.headersSent) {
+            return res.status(500).json({ success: false, error: error.message });
+        }
+    }
+});
 
 /**
  * GET /api/fx-flow/status

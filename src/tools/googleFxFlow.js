@@ -12,6 +12,7 @@ import { logger } from '../utils/logger.js';
 import { uploadToR2 } from '../services/r2Service.js';
 import { getJobsCollection } from '../db.js';
 import { closeLiveBrowser } from '../services/liveBrowserManager.js';
+import { generationStreamManager } from '../services/generationStreamManager.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GOOGLE_FX_URL = 'https://flow.google.com/';
@@ -39,6 +40,7 @@ export function isTargetClosedError(err) {
 
 export async function closeSharedContext() {
     sharedProjectPage = null;
+    await generationStreamManager.clearContext().catch(() => {});
     if (sharedContext) {
         const ctxToClose = sharedContext;
         sharedContext = null;
@@ -159,6 +161,9 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     _attachPageDiagnostics(page) {
+        if (sharedContext && page && !page.isClosed()) {
+            generationStreamManager.attachContext(sharedContext, page);
+        }
         if (!page || diagnosedPages.has(page)) return page;
         diagnosedPages.add(page);
         page.on('close', () => {
@@ -282,8 +287,10 @@ export class GoogleFxFlowTool extends BaseTool {
             sharedContext.on('close', () => {
                 sharedContext = null;
                 sharedProjectPage = null;
+                generationStreamManager.clearContext().catch(() => {});
                 console.warn('[GoogleFX] ⚠️ Shared browser context was closed.');
             });
+            generationStreamManager.attachContext(sharedContext);
 
             // Auto-inject decrypted cookies if cookies.json or storageState.json exists in profileDir
             const cookiesJsonPath = path.join(profileDir, 'cookies.json');
@@ -462,6 +469,7 @@ export class GoogleFxFlowTool extends BaseTool {
         let totalMs = 0;
         this._avatarAttachedInProject = false;
         this._lastAvatarName = effectiveAvatarName;
+        generationStreamManager.setActiveJob(itemId);
 
         try {
             // ── Scene 2+ OR Retry: Reuse shared project page if available ──────────────────
@@ -892,6 +900,7 @@ export class GoogleFxFlowTool extends BaseTool {
             console.error(`[GoogleFX] ❌ Execution error: ${err.message}`);
             throw err;
         } finally {
+            generationStreamManager.clearActiveJob(itemId);
             const isCompletedSuccessfully = !!(result && (result.videoUrl || result.imageUrl));
             const isLastScene = sceneNumber >= totalScenes;
 

@@ -177,7 +177,7 @@ app.use(async (req, res, next) => {
  * Native HTTP streaming reverse proxy.
  */
 function proxyRequest(req, res, targetPort, targetPath, instanceKey = null) {
-    const isStream = targetPath.includes('/api/session/live/stream');
+    const isStream = targetPath.includes('/api/session/live/stream') || targetPath.includes('/api/fx-flow/live/stream');
     const options = {
         hostname: '127.0.0.1',
         port: targetPort,
