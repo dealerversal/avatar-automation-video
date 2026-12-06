@@ -36,6 +36,8 @@ class GenerationQueue {
         const { itemId, type, prompt, settings, avatarName } = currentJobData;
         const effectiveAvatarName = (avatarName && String(avatarName).trim()) || 'me';
         const mediaUrl = currentJobData.mediaUrl || currentJobData.imageUrl || null;
+        const storyboardUrl = currentJobData.storyboardUrl || null;
+        const fallbackFullPrompt = currentJobData.fallbackFullPrompt || null;
         const proxy = currentJobData.proxy || null; // Webshare proxy config (may be null = direct)
         const sceneNumber = currentJobData.sceneNumber || 1;
         const totalScenes = currentJobData.totalScenes || 1;
@@ -69,7 +71,7 @@ class GenerationQueue {
 
             // Get automation tool
             const tool = registry.getTool('google_fx_flow');
-            const result = await tool.execute({ itemId, prompt, type, settings, mediaUrl, imageUrl: mediaUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene });
+            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene });
 
             const durationMs = Date.now() - startTime;
             const isVideoType = type === 'video' || type === 'avatar_video';
@@ -245,9 +247,11 @@ class GenerationQueue {
                     itemId: job.itemId,
                     type: job.type,
                     prompt: job.prompt,
+                    fallbackFullPrompt: job.fallbackFullPrompt || null,
                     settings: job.settings,
                     mediaUrl: job.mediaUrl || job.imageUrl || null,
                     imageUrl: job.mediaUrl || job.imageUrl || null,
+                    storyboardUrl: job.storyboardUrl || null,
                     avatarName: job.avatarName || 'me',
                     sceneNumber: job.sceneNumber || 1,
                     totalScenes: job.totalScenes || 1,

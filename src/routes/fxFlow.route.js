@@ -27,6 +27,10 @@ const generateAvatarSchema = Joi.object({
     imageUrl: Joi.string().uri().optional().allow(null, '').messages({
         'string.uri': 'imageUrl must be a valid URL',
     }),
+    storyboardUrl: Joi.string().uri().optional().allow(null, '').messages({
+        'string.uri': 'storyboardUrl must be a valid URL',
+    }),
+    fallbackFullPrompt: Joi.string().optional().allow(null, ''),
     proxy: Joi.object({
         server: Joi.string().optional().allow(null, ''),
         username: Joi.string().optional().allow(null, ''),
@@ -68,6 +72,8 @@ const handleGenerateAvatarVideo = async (req, res) => {
     const type = value.type || 'avatar_video';
     const avatarName = (value.avatarName && String(value.avatarName).trim()) || 'me';
     const mediaUrl = value.mediaUrl || value.imageUrl || null;
+    const storyboardUrl = value.storyboardUrl || null;
+    const fallbackFullPrompt = value.fallbackFullPrompt || null;
     const proxy = value.proxy || null; // Webshare proxy config { server, username, password }
     const sceneNumber = value.sceneNumber || 1;
     const totalScenes = value.totalScenes || 1;
@@ -98,9 +104,11 @@ const handleGenerateAvatarVideo = async (req, res) => {
             itemId,
             type,
             prompt,
+            fallbackFullPrompt,
             settings,
             mediaUrl,
             imageUrl: mediaUrl,
+            storyboardUrl,
             avatarName,
             sceneNumber,
             totalScenes,
@@ -128,9 +136,11 @@ const handleGenerateAvatarVideo = async (req, res) => {
             itemId,
             type,
             prompt,
+            fallbackFullPrompt,
             settings,
             mediaUrl,
             imageUrl: mediaUrl,
+            storyboardUrl,
             avatarName,
             sceneNumber,
             totalScenes,
