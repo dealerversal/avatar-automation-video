@@ -2048,48 +2048,59 @@ export class GoogleFxFlowTool extends BaseTool {
         await this._switchMediaTab(page, 'Images');
         await page.waitForTimeout(1000);
 
-        // ── Step 3: Click "Upload media" button via filechooser event ─────────
+        // ── Step 3: Click "Upload media" (button.sidebar-upload-btn) via filechooser / input[type="file"] ──
         console.log(`      📤 Triggering Upload media file chooser...`);
         let uploaded = false;
         for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-                // Find the Upload media button
-                const uploadBtnCoords = await page.evaluate(() => {
-                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                    const allBtns = Array.from(document.querySelectorAll('button'));
-                    const uploadBtn = allBtns.find(b => {
-                        if (!isVisible(b)) return false;
-                        const txt = (b.innerText || b.textContent || '').toLowerCase();
-                        const icons = Array.from(b.querySelectorAll('i, [class*="google-symbols"]'));
-                        const hasUploadIcon = icons.some(i => (i.textContent || '').trim() === 'upload');
-                        return hasUploadIcon || txt.includes('upload media') || txt === 'upload';
-                    });
-                    if (uploadBtn) {
-                        if (window.__highlight) window.__highlight(uploadBtn);
-                        uploadBtn.scrollIntoView({ block: 'center' });
-                        const r = uploadBtn.getBoundingClientRect();
-                        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
-                    }
-                    return null;
-                });
+                // Ensure media popover is open and on Images tab on every attempt
+                await this._openMediaPanel(page);
+                await this._switchMediaTab(page, 'Images');
+                await page.waitForTimeout(500);
 
-                if (!uploadBtnCoords) {
-                    console.warn(`      ⚠️ Upload media button not found (attempt ${attempt}/3)`);
+                const uploadBtnLocator = page.locator(
+                    'flow-add-menu-popover-content button.sidebar-upload-btn, flow-add-menu-popover-content button:has-text("Upload media")'
+                ).first();
+
+                const isUploadVisible = await uploadBtnLocator.isVisible().catch(() => false);
+                if (!isUploadVisible) {
+                    console.warn(`      ⚠️ Upload media button (button.sidebar-upload-btn) not found inside popover (attempt ${attempt}/3)`);
                     await page.waitForTimeout(1000);
                     continue;
                 }
 
-                console.log(`      🖱️ Clicking Upload media at [${uploadBtnCoords.cx}, ${uploadBtnCoords.cy}] (attempt ${attempt})...`);
+                await uploadBtnLocator.scrollIntoViewIfNeeded().catch(() => {});
+                const preInputCount = await page.locator('input[type="file"]').count().catch(() => 0);
 
-                // Wait for file chooser and click simultaneously
-                const [fileChooser] = await Promise.all([
-                    page.waitForEvent('filechooser', { timeout: 8000 }),
-                    page.mouse.click(uploadBtnCoords.cx, uploadBtnCoords.cy),
-                ]);
+                console.log(`      🖱️ Clicking "Upload media" (button.sidebar-upload-btn) (attempt ${attempt}/3)...`);
 
-                console.log(`      📁 File chooser opened — setting file: ${tmpPath}`);
-                await fileChooser.setFiles(tmpPath);
-                console.log(`      ✅ File set in chooser successfully!`);
+                let fileSetViaChooser = false;
+                try {
+                    const [fileChooser] = await Promise.all([
+                        page.waitForEvent('filechooser', { timeout: 10000 }),
+                        uploadBtnLocator.click({ timeout: 5000 }),
+                    ]);
+                    console.log(`      📁 File chooser opened — setting file: ${tmpPath}`);
+                    await fileChooser.setFiles(tmpPath);
+                    fileSetViaChooser = true;
+                } catch (chooserErr) {
+                    // Google Flow dynamically appends <input type="file"> to <body> when sidebar-upload-btn is clicked.
+                    // If filechooser event timed out, attach directly to the created <input type="file">.
+                    await page.waitForTimeout(500);
+                    const postInputCount = await page.locator('input[type="file"]').count().catch(() => 0);
+                    if (postInputCount > preInputCount || postInputCount > 0) {
+                        console.warn(`      ⚠️ filechooser timed out (${chooserErr.message}) — setting file directly on injected <input type="file"> (${postInputCount} found)...`);
+                        await page.locator('input[type="file"]').last().setInputFiles(tmpPath);
+                        fileSetViaChooser = true;
+                    } else {
+                        throw chooserErr;
+                    }
+                }
+
+                if (!fileSetViaChooser) {
+                    throw new Error('Could not set file via filechooser or <input type="file">');
+                }
+                console.log(`      ✅ File set successfully!`);
 
                 // ── Step 1: Handle "Rights to use this video" dialog ─────────────────
                 console.log(`      🔍 Checking for "Rights to use this video" dialog...`);
@@ -2263,7 +2274,10 @@ export class GoogleFxFlowTool extends BaseTool {
                     await this._switchMediaTab(page, tabToCheck);
                     await page.waitForTimeout(600);
 
-                    // 3. Locate uploaded asset card & click it via trusted mouse click so <flow-add-menu-detail-pane> updates
+                    // 3. Locate uploaded asset card.
+                    // IMPORTANT (live UI behavior):
+                    // - If card is NOT active: clicking it marks it .asset-item-active and shows "Add to prompt" in <flow-add-menu-detail-pane>.
+                    // - If card IS ALREADY .asset-item-active (auto-set on upload): clicking it directly attaches it & closes the popover!
                     const itemTarget = await page.evaluate((fname) => {
                         const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                         const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
@@ -2273,29 +2287,48 @@ export class GoogleFxFlowTool extends BaseTool {
                         const match = exactMatch || nonUploading[0] || items[0];
 
                         if (!match) return null;
+                        const isActive = (match.className || '').includes('asset-item-active');
                         match.scrollIntoView({ block: 'center' });
                         const r = match.getBoundingClientRect();
                         return {
                             label: (match.innerText || '').trim().replace(/\n/g, ' '),
                             isExact: !!exactMatch,
+                            isActive,
                             cx: Math.round(r.left + r.width / 2),
                             cy: Math.round(r.top + r.height / 2),
                         };
                     }, targetFilename);
 
+                    let addClicked = false;
                     if (itemTarget) {
-                        console.log(`      📌 Selecting asset in "${tabToCheck}" tab (exact=${itemTarget.isExact}): "${itemTarget.label}" at [${itemTarget.cx}, ${itemTarget.cy}]`);
-                        await page.mouse.click(itemTarget.cx, itemTarget.cy);
-                        await page.waitForTimeout(600);
+                        if (itemTarget.isActive) {
+                            console.log(`      📌 Asset already active in "${tabToCheck}" tab (exact=${itemTarget.isExact}): "${itemTarget.label}" — clicking "Add to prompt"...`);
+                            addClicked = await this._clickDetailAddToPromptButton(page, 2500);
+                        }
+                        if (!addClicked) {
+                            console.log(`      📌 Clicking asset in "${tabToCheck}" tab (exact=${itemTarget.isExact}, active=${itemTarget.isActive}): "${itemTarget.label}" at [${itemTarget.cx}, ${itemTarget.cy}]`);
+                            await page.mouse.click(itemTarget.cx, itemTarget.cy);
+                            await page.waitForTimeout(600);
+
+                            // Check if clicking an active item already attached it and closed the popover
+                            const popoverStillOpen = await page.evaluate(() => {
+                                const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                                const pop = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+                                return !!pop && isVisible(pop);
+                            });
+
+                            if (popoverStillOpen) {
+                                addClicked = await this._clickDetailAddToPromptButton(page, 4500);
+                            } else {
+                                console.log(`      ✅ Clicking active asset closed popover directly — verifying prompt bar chip...`);
+                                addClicked = true;
+                            }
+                        }
                     } else {
                         console.warn(`      ⚠️ No asset items visible in "${tabToCheck}" tab (attempt ${attempt}/5)`);
                     }
 
-                    // 4. Wait for <flow-add-menu-detail-pane> button.detail-add-to-prompt-btn & click via trusted mouse click
-                    const addClicked = await this._clickDetailAddToPromptButton(page, 4500);
-
                     if (addClicked) {
-                        console.log(`      🖱️ Clicked "Add to prompt" button for uploaded image!`);
                         await page.waitForTimeout(800);
                     } else {
                         console.warn(`      ⚠️ "Add to prompt" button not found for uploaded image (attempt ${attempt}/5)`);
@@ -2305,11 +2338,10 @@ export class GoogleFxFlowTool extends BaseTool {
 
                     // 5. Verify a <flow-image-ingredient-chip> was actually added in prompt bar
                     const afterBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
-                    const imageAdded = addClicked && (
+                    const imageAdded =
                         afterBar.imageCount > beforeBar.imageCount ||
                         (beforeBar.imageCount === 0 && afterBar.hasImage) ||
-                        afterBar.totalCount > beforeBar.totalCount
-                    );
+                        (addClicked && afterBar.totalCount > beforeBar.totalCount);
 
                     if (imageAdded) {
                         console.log(`      ✅ Uploaded reference image chip confirmed attached in prompt bar (images: ${beforeBar.imageCount} -> ${afterBar.imageCount}, total: ${afterBar.totalCount})!`);
@@ -2562,22 +2594,33 @@ export class GoogleFxFlowTool extends BaseTool {
                 continue;
             }
 
-            if (!avatarCard.isActive) {
-                console.log(`      📌 Selecting Avatar card "${avatarCard.label}" at [${avatarCard.cx}, ${avatarCard.cy}]...`);
+            let addClicked = false;
+            if (avatarCard.isActive) {
+                console.log(`      📌 Avatar card "${avatarCard.label}" already active in detail pane — clicking "Add to prompt"...`);
+                addClicked = await this._clickDetailAddToPromptButton(page, 2500);
+            }
+            if (!addClicked) {
+                console.log(`      📌 Clicking Avatar card "${avatarCard.label}" at [${avatarCard.cx}, ${avatarCard.cy}]...`);
                 await page.mouse.click(avatarCard.cx, avatarCard.cy);
                 await page.waitForTimeout(500);
-            } else {
-                console.log(`      📌 Avatar card "${avatarCard.label}" already active in detail pane.`);
+
+                const popoverStillOpen = await page.evaluate(() => {
+                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                    const pop = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+                    return !!pop && isVisible(pop);
+                });
+                if (popoverStillOpen) {
+                    addClicked = await this._clickDetailAddToPromptButton(page, 4500);
+                } else {
+                    addClicked = true;
+                }
             }
 
-            // Step 4: Wait for <flow-add-menu-detail-pane> button.detail-add-to-prompt-btn & click via trusted mouse click
-            const addClicked = await this._clickDetailAddToPromptButton(page, 4500);
             if (!addClicked) {
                 console.warn(`      ⚠️ "Add to prompt" button not found for Avatar "${targetAvatar}" (attempt ${attempt}/3)`);
                 try { await page.keyboard.press('Escape'); } catch {}
                 continue;
             }
-            console.log(`      🖱️ Clicked "Add to prompt" button for Avatar "${targetAvatar}"!`);
             await page.waitForTimeout(800);
 
             // Step 5: Verify <flow-likeness-ingredient-chip> actually appeared in prompt bar
