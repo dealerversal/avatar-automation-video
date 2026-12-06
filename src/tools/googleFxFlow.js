@@ -502,6 +502,9 @@ export class GoogleFxFlowTool extends BaseTool {
 
                             // Step 1: Upload and attach reference image (always attach last frame on Scene 2+; on Scene 1 retry attach if image missing)
                             if (frameToAttach) {
+                                if (sceneNumber > 1) {
+                                    await this._clearStaleImageChips(page);
+                                }
                                 if (sceneNumber > 1 || !barBefore.hasImage) {
                                     const imgLabel = sceneNumber > 1 ? 'last frame of previous scene' : 'reference storyboard image';
                                     console.log(`\n🖼️ [Scene ${sceneNumber}] [STEP 1/2] Attaching ${imgLabel} to prompt bar: ${frameToAttach}...`);
@@ -1715,19 +1718,18 @@ export class GoogleFxFlowTool extends BaseTool {
                     return true;
                 };
 
-                // Priority 1: Exact aria-label
-                const addByAria = document.querySelector('button[aria-label="Add ingredients to the prompt box"]');
-                if (addByAria && isVisible(addByAria)) {
-                    const r = addByAria.getBoundingClientRect();
-                    return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), name: 'aria-button' };
-                }
+                    const found = Array.from(document.querySelectorAll('button.add-menu-trigger, button[aria-label="Add ingredients to the prompt box"], button[aria-label*="Add ingredients" i]')).filter(isVisible);
+                    if (found.length > 0) {
+                        const r = found[0].getBoundingClientRect();
+                        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), name: 'add-menu-trigger' };
+                    }
 
-                // Priority 2: Button with add_2 icon
+                // Priority 2: Button with add / add_2 icon
                 const allBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && isNotChip(b));
                 const addByIcon = allBtns.find(b => {
                     const txt = (b.innerText || b.textContent || '').trim();
                     const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-                    return txt === 'add_2' || txt.includes('add_2') || aria.includes('add ingredient');
+                    return txt === 'add' || txt === 'add_2' || txt.includes('add_2') || aria.includes('add ingredient');
                 });
                 if (addByIcon) {
                     const r = addByIcon.getBoundingClientRect();
@@ -1747,7 +1749,7 @@ export class GoogleFxFlowTool extends BaseTool {
                         });
                         const plusBtn = candidateBtns.find(b => {
                             const txt = (b.innerText || b.textContent || '').trim();
-                            return txt === '+' || txt === 'add_2' || (b.getAttribute('aria-label') || '').includes('add');
+                            return txt === '+' || txt === 'add' || txt === 'add_2' || (b.getAttribute('aria-label') || '').toLowerCase().includes('add');
                         });
                         if (plusBtn) {
                             const r = plusBtn.getBoundingClientRect();
@@ -1786,22 +1788,114 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     /**
-     * Switches tab in the ingredients popover (e.g. 'Images', 'Avatars', 'Uploads')
+     * Switches tab in the ingredients popover (e.g. 'Images', 'Avatars', 'Uploads') using a trusted mouse click.
      */
     async _switchMediaTab(page, tabName) {
         console.log(`      📂 Switching to "${tabName}" tab in ingredients popover...`);
-        const switched = await page.evaluate((targetTab) => {
+        const tabCoords = await page.evaluate((targetTab) => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-            const tabs = Array.from(document.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
+            const popover = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]') || document;
+            const tabs = Array.from(popover.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
             const match = tabs.find(t => (t.innerText || '').toLowerCase().includes(targetTab.toLowerCase()));
-            if (match) {
-                match.click();
-                return true;
-            }
-            return false;
+            if (!match) return null;
+            match.scrollIntoView({ block: 'center' });
+            const r = match.getBoundingClientRect();
+            return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
         }, tabName);
-        await page.waitForTimeout(1000);
-        return switched;
+
+        if (!tabCoords) return false;
+        try {
+            await page.mouse.click(tabCoords.cx, tabCoords.cy);
+        } catch {
+            await page.evaluate((targetTab) => {
+                const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                const tabs = Array.from(document.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
+                const match = tabs.find(t => (t.innerText || '').toLowerCase().includes(targetTab.toLowerCase()));
+                if (match) match.click();
+            }, tabName);
+        }
+        await page.waitForTimeout(800);
+        return true;
+    }
+
+    /**
+     * Waits for <flow-add-menu-detail-pane> button.detail-add-to-prompt-btn and clicks it via trusted mouse click.
+     * In Google Flow, clicking this attaches the active asset and automatically closes the popover.
+     */
+    async _clickDetailAddToPromptButton(page, timeoutMs = 4000) {
+        const deadline = Date.now() + timeoutMs;
+        let btnCoords = null;
+
+        while (Date.now() < deadline) {
+            btnCoords = await page.evaluate(() => {
+                const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                const pane = document.querySelector('flow-add-menu-detail-pane, flow-add-menu-popover-content') || document;
+                const btn =
+                    Array.from(pane.querySelectorAll('button.detail-add-to-prompt-btn')).find(isVisible) ||
+                    Array.from(pane.querySelectorAll('button')).find(b => {
+                        if (!isVisible(b)) return false;
+                        const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                        return txt === 'add to prompt' || txt.includes('add to prompt');
+                    });
+                if (!btn) return null;
+                btn.scrollIntoView({ block: 'center' });
+                const r = btn.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return null;
+                return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+            });
+            if (btnCoords) break;
+            await page.waitForTimeout(250);
+        }
+
+        if (!btnCoords) return false;
+
+        await page.mouse.click(btnCoords.cx, btnCoords.cy);
+
+        // Wait up to 2.5s for flow-add-menu-popover-content to auto-close after clicking "Add to prompt"
+        const closeDeadline = Date.now() + 2500;
+        while (Date.now() < closeDeadline) {
+            const stillOpen = await page.evaluate(() => {
+                const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                const pop = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+                return !!pop && isVisible(pop);
+            });
+            if (!stillOpen) break;
+            await page.waitForTimeout(200);
+        }
+
+        // Only press Escape if popover remained open for any reason
+        const popoverStillOpen = await page.evaluate(() => {
+            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+            const pop = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+            return !!pop && isVisible(pop);
+        });
+        if (popoverStillOpen) {
+            await page.keyboard.press('Escape');
+            await page.waitForTimeout(400);
+        }
+        return true;
+    }
+
+    /**
+     * Removes any existing image chips (<flow-image-ingredient-chip>) from the prompt bar
+     * while preserving avatar chips (<flow-likeness-ingredient-chip>).
+     */
+    async _clearStaleImageChips(page) {
+        for (let pass = 0; pass < 4; pass++) {
+            const chipCoords = await page.evaluate(() => {
+                const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                const imgChipBtn = Array.from(document.querySelectorAll('flow-ingredient-bar flow-image-ingredient-chip button.chip-container')).find(isVisible);
+                if (!imgChipBtn) return null;
+                const r = imgChipBtn.getBoundingClientRect();
+                return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+            });
+            if (!chipCoords) break;
+            console.log(`      🧹 Removing stale image chip from prompt bar at [${chipCoords.cx}, ${chipCoords.cy}]...`);
+            await page.mouse.move(chipCoords.cx, chipCoords.cy);
+            await page.waitForTimeout(200);
+            await page.mouse.click(chipCoords.cx, chipCoords.cy);
+            await page.waitForTimeout(500);
+        }
     }
 
     /**
@@ -2124,12 +2218,12 @@ export class GoogleFxFlowTool extends BaseTool {
                     const uploadState = await page.evaluate((fname) => {
                         const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                         const popover = document.querySelector('flow-add-menu-popover-content');
-                        if (!popover) return { isUploading: true, hasFinishedItem: false };
-                        const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
+                        if (!popover) return { isUploading: true, hasFinishedItem: false, itemsText: [] };
+                        const items = Array.from(popover.querySelectorAll('button.asset-item[role="option"], button.asset-item, [role="option"]')).filter(isVisible);
                         const uploadingItem = items.find(it => (it.innerText || '').toLowerCase().includes('uploading'));
                         const finishedItem = items.find(it => {
                             const txt = (it.innerText || '').toLowerCase();
-                            return (txt.includes(fname.toLowerCase()) || txt.includes('storyboard') || txt.includes('upload_ref')) && !txt.includes('uploading');
+                            return txt.includes(fname.toLowerCase()) && !txt.includes('uploading');
                         });
                         const progress = document.querySelector('[role="progressbar"], mat-progress-bar, progress');
                         return {
@@ -2155,88 +2249,61 @@ export class GoogleFxFlowTool extends BaseTool {
                     uploadDoneInBackground = true;
                 }
 
-                // ── PHASE 2: Select uploaded asset in Images tab & click "Add to prompt" ──
-                console.log(`      📂 Phase 2: Selecting uploaded asset (${targetFilename}) in Images tab and adding to prompt bar...`);
+                // ── PHASE 2: Select uploaded asset in Images/Uploads tab & click "Add to prompt" ──
+                console.log(`      📂 Phase 2: Selecting uploaded asset (${targetFilename}) and adding to prompt bar...`);
                 const beforeBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
                 let phase2Success = false;
                 for (let attempt = 1; attempt <= 5 && !phase2Success; attempt++) {
                     // 1. Ensure popover/drawer is open
                     await this._openMediaPanel(page);
-                    await page.waitForTimeout(800);
+                    await page.waitForTimeout(500);
 
-                    // 2. Switch to Images tab
-                    await this._switchMediaTab(page, 'Images');
-                    await page.waitForTimeout(1000);
+                    // 2. Switch to Images tab (try Uploads tab on attempt 3 & 5 as fallback if not shown in Images)
+                    const tabToCheck = (attempt === 3 || attempt === 5) ? 'Uploads' : 'Images';
+                    await this._switchMediaTab(page, tabToCheck);
+                    await page.waitForTimeout(600);
 
-                    // 3. Click the newly uploaded image item (strictly prioritize exact filename match first, else newest item[0])
-                    const selectedItem = await page.evaluate((fname) => {
+                    // 3. Locate uploaded asset card & click it via trusted mouse click so <flow-add-menu-detail-pane> updates
+                    const itemTarget = await page.evaluate((fname) => {
                         const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                         const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
-                        const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
+                        const items = Array.from(popover.querySelectorAll('button.asset-item[role="option"], button.asset-item, [role="option"]')).filter(isVisible);
                         const nonUploading = items.filter(b => !(b.innerText || '').toLowerCase().includes('uploading'));
                         const exactMatch = nonUploading.find(b => (b.innerText || '').toLowerCase().includes(fname.toLowerCase()));
                         const match = exactMatch || nonUploading[0] || items[0];
 
-                        if (match) {
-                            match.click();
-                            return (match.innerText || '').trim().replace(/\n/g, ' ');
-                        }
-                        return null;
+                        if (!match) return null;
+                        match.scrollIntoView({ block: 'center' });
+                        const r = match.getBoundingClientRect();
+                        return {
+                            label: (match.innerText || '').trim().replace(/\n/g, ' '),
+                            isExact: !!exactMatch,
+                            cx: Math.round(r.left + r.width / 2),
+                            cy: Math.round(r.top + r.height / 2),
+                        };
                     }, targetFilename);
 
-                    if (selectedItem) {
-                        console.log(`      📌 Selected image asset in Images tab: "${selectedItem}"`);
-                        await page.waitForTimeout(1000);
-                    }
-
-                    // 4. Click "Add to prompt" button (DOM click + mouse fallback)
-                    let addClicked = await page.evaluate(() => {
-                        const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                        const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                            if (!isVisible(b)) return false;
-                            const txt = (b.innerText || '').trim().toLowerCase();
-                            return txt === 'add to prompt' || txt.includes('add to prompt');
-                        });
-                        if (btn) {
-                            btn.scrollIntoView({ block: 'center' });
-                            btn.click();
-                            return true;
-                        }
-                        return false;
-                    });
-
-                    if (!addClicked) {
-                        // Retry click once after brief settle in case selection animation was still opening detail view
+                    if (itemTarget) {
+                        console.log(`      📌 Selecting asset in "${tabToCheck}" tab (exact=${itemTarget.isExact}): "${itemTarget.label}" at [${itemTarget.cx}, ${itemTarget.cy}]`);
+                        await page.mouse.click(itemTarget.cx, itemTarget.cy);
                         await page.waitForTimeout(600);
-                        const addCoords = await page.evaluate(() => {
-                            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                            const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                                if (!isVisible(b)) return false;
-                                const txt = (b.innerText || '').trim().toLowerCase();
-                                return txt === 'add to prompt' || txt.includes('add to prompt');
-                            });
-                            if (!btn) return null;
-                            const r = btn.getBoundingClientRect();
-                            return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
-                        });
-                        if (addCoords) {
-                            await page.mouse.click(addCoords.cx, addCoords.cy);
-                            addClicked = true;
-                        }
+                    } else {
+                        console.warn(`      ⚠️ No asset items visible in "${tabToCheck}" tab (attempt ${attempt}/5)`);
                     }
+
+                    // 4. Wait for <flow-add-menu-detail-pane> button.detail-add-to-prompt-btn & click via trusted mouse click
+                    const addClicked = await this._clickDetailAddToPromptButton(page, 4500);
 
                     if (addClicked) {
                         console.log(`      🖱️ Clicked "Add to prompt" button for uploaded image!`);
-                        await page.waitForTimeout(1500);
+                        await page.waitForTimeout(800);
                     } else {
                         console.warn(`      ⚠️ "Add to prompt" button not found for uploaded image (attempt ${attempt}/5)`);
+                        try { await page.keyboard.press('Escape'); } catch {}
+                        await page.waitForTimeout(600);
                     }
 
-                    // Close popover
-                    await page.keyboard.press('Escape');
-                    await page.waitForTimeout(1000);
-
-                    // 5. Verify an image chip was actually added (do NOT confuse pre-existing avatar chip with image chip)
+                    // 5. Verify a <flow-image-ingredient-chip> was actually added in prompt bar
                     const afterBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
                     const imageAdded = addClicked && (
                         afterBar.imageCount > beforeBar.imageCount ||
@@ -2250,7 +2317,7 @@ export class GoogleFxFlowTool extends BaseTool {
                         break;
                     }
 
-                    await page.waitForTimeout(1000);
+                    await page.waitForTimeout(800);
                 }
 
                 if (!phase2Success) {
@@ -2342,10 +2409,30 @@ export class GoogleFxFlowTool extends BaseTool {
         const targetAvatar = String(avatarName || 'me').trim().toLowerCase();
         return await page.evaluate((avatarLower) => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+
+            // Exact live Google Flow DOM components inside <flow-ingredient-bar>:
+            // - Avatar chip: <flow-likeness-ingredient-chip> -> button.chip-container (img alt="Likeness ingredient image" + mat-icon.type-badge "face")
+            // - Image chip:  <flow-image-ingredient-chip>    -> button.chip-container (img alt="Ingredient image")
+            const likenessChips = Array.from(document.querySelectorAll('flow-ingredient-bar flow-likeness-ingredient-chip button.chip-container, flow-likeness-ingredient-chip button.chip-container')).filter(isVisible);
+            const imageIngredientChips = Array.from(document.querySelectorAll('flow-ingredient-bar flow-image-ingredient-chip button.chip-container, flow-image-ingredient-chip button.chip-container')).filter(isVisible);
+
+            if (likenessChips.length > 0 || imageIngredientChips.length > 0) {
+                const avatarCount = likenessChips.length;
+                const imageCount = imageIngredientChips.length;
+                return {
+                    totalCount: avatarCount + imageCount,
+                    avatarCount,
+                    imageCount,
+                    hasAvatar: avatarCount > 0,
+                    hasImage: imageCount > 0,
+                };
+            }
+
+            // Generic fallback if chip wrapper tags differ
             const promptArea = Array.from(document.querySelectorAll('[role="textbox"], [contenteditable="true"], textarea'))
                 .find(el => isVisible(el) && el.getBoundingClientRect().left > window.innerWidth * 0.4);
 
-            let chips = Array.from(document.querySelectorAll('button.chip-container, button[class*="chip-container"], [class*="ingredient-chip"], [class*="attachment-chip"]')).filter(isVisible);
+            let chips = Array.from(document.querySelectorAll('flow-ingredient-bar button.chip-container, button.chip-container, button[class*="chip-container"]')).filter(isVisible);
 
             if (chips.length === 0 && promptArea) {
                 let container = promptArea.parentElement;
@@ -2360,34 +2447,26 @@ export class GoogleFxFlowTool extends BaseTool {
                 }
             }
 
-            if (chips.length === 0 && promptArea) {
-                let container = promptArea.parentElement;
-                for (let i = 0; i < 8 && container; i++) {
-                    const imgs = Array.from(container.querySelectorAll('img')).filter(isVisible);
-                    if (imgs.length > 0) {
-                        chips = imgs;
-                        break;
-                    }
-                    container = container.parentElement;
-                }
-            }
-
             let avatarCount = 0;
             let imageCount = 0;
 
             for (const chip of chips) {
                 const imgEl = chip.tagName === 'IMG' ? chip : chip.querySelector('img');
+                const badgeEl = chip.querySelector('mat-icon.type-badge, [class*="type-badge"]');
+                const badgeText = (badgeEl?.innerText || badgeEl?.textContent || '').trim().toLowerCase();
+                const alt = (imgEl?.getAttribute('alt') || '').toLowerCase();
                 const txt = (
                     chip.innerText ||
                     chip.textContent ||
                     chip.getAttribute('aria-label') ||
-                    imgEl?.getAttribute('alt') ||
                     ''
                 ).toLowerCase();
                 const src = (imgEl?.getAttribute('src') || '').toLowerCase();
-                // Use word-boundary matching so filenames like "last_frame" do NOT match "me"
                 const words = txt.split(/[^a-z0-9]+/).filter(Boolean);
+
                 const isAvatar =
+                    badgeText === 'face' ||
+                    alt.includes('likeness') ||
                     txt.includes('avatar') ||
                     src.includes('avatar') ||
                     words.includes(avatarLower) ||
@@ -2411,8 +2490,8 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     /**
-     * Opens media panel, navigates to "Avatar" tab, selects the avatar card, clicks "Add to Prompt".
-     * Checks first if avatar is already attached, and verifies the chip actually appeared afterwards.
+     * Opens media panel, navigates to "Avatars" tab, selects the avatar card, clicks "Add to prompt".
+     * Checks first if avatar (<flow-likeness-ingredient-chip>) is already attached, and verifies afterwards.
      */
     async _addAvatarToPrompt(page, avatarName = 'me') {
         const targetAvatar = (avatarName && String(avatarName).trim()) || 'me';
@@ -2447,89 +2526,61 @@ export class GoogleFxFlowTool extends BaseTool {
                 console.warn(`      ⚠️ Could not open media panel for Avatar (attempt ${attempt}/3)`);
                 continue;
             }
-            await page.waitForTimeout(800);
+            await page.waitForTimeout(500);
 
             // Step 2: Switch strictly to "Avatars" tab in the popover
             await this._switchMediaTab(page, 'Avatars');
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(600);
 
-            // Step 3: Ensure Avatar card is selected and "Add to prompt" is clicked
-            const addClicked = await page.evaluate((targetName) => {
+            // Step 3: Select matching Avatar card via trusted mouse click if not already active
+            const avatarCard = await page.evaluate((targetName) => {
                 const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
                 const popover = document.querySelector('flow-add-menu-popover-content') || document.body;
                 const targetLower = String(targetName || 'me').toLowerCase();
-
-                // Check if "Add to prompt" is ALREADY visible (avatar preselected)
-                const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                    if (!isVisible(b)) return false;
-                    const txt = (b.innerText || '').trim().toLowerCase();
-                    return txt === 'add to prompt' || txt.includes('add to prompt');
-                });
-
-                if (btn) {
-                    btn.scrollIntoView({ block: 'center' });
-                    btn.click();
-                    return 'clicked_direct';
-                }
-
-                // If not showing, click the matching Avatar card
-                const items = Array.from(popover.querySelectorAll('button.asset-item, [role="option"]')).filter(isVisible);
-                const me = items.find(it => {
+                const items = Array.from(popover.querySelectorAll('button.asset-item[role="option"], button.asset-item, [role="option"]')).filter(isVisible);
+                const match = items.find(it => {
                     const txt = (it.innerText || '').toLowerCase();
                     const words = txt.split(/[^a-z0-9]+/).filter(Boolean);
                     return !txt.includes('rename') && (words.includes(targetLower) || txt.includes('avatar'));
                 }) || items[0];
 
-                if (me) {
-                    me.click();
-                    return 'clicked_item';
-                }
-                return 'not_found';
+                if (!match) return null;
+                const isActive = (match.className || '').includes('asset-item-active');
+                match.scrollIntoView({ block: 'center' });
+                const r = match.getBoundingClientRect();
+                return {
+                    label: (match.innerText || '').trim().replace(/\n/g, ' '),
+                    isActive,
+                    cx: Math.round(r.left + r.width / 2),
+                    cy: Math.round(r.top + r.height / 2),
+                };
             }, targetAvatar);
 
-            console.log(`      📌 Avatar action: "${addClicked}"`);
-            await page.waitForTimeout(1000);
-
-            if (addClicked === 'clicked_item') {
-                const detailClicked = await page.evaluate(() => {
-                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                    const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                        if (!isVisible(b)) return false;
-                        const txt = (b.innerText || '').trim().toLowerCase();
-                        return txt === 'add to prompt' || txt.includes('add to prompt');
-                    });
-                    if (btn) {
-                        btn.scrollIntoView({ block: 'center' });
-                        btn.click();
-                        return true;
-                    }
-                    return false;
-                });
-                if (!detailClicked) {
-                    await page.waitForTimeout(600);
-                    const addCoords = await page.evaluate(() => {
-                        const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                        const btn = Array.from(document.querySelectorAll('button.detail-add-to-prompt-btn, button')).find(b => {
-                            if (!isVisible(b)) return false;
-                            const txt = (b.innerText || '').trim().toLowerCase();
-                            return txt === 'add to prompt' || txt.includes('add to prompt');
-                        });
-                        if (!btn) return null;
-                        const r = btn.getBoundingClientRect();
-                        return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
-                    });
-                    if (addCoords) {
-                        await page.mouse.click(addCoords.cx, addCoords.cy);
-                    }
-                }
-                await page.waitForTimeout(1500);
+            if (!avatarCard) {
+                console.warn(`      ⚠️ No Avatar option found in Avatars tab (attempt ${attempt}/3)`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                continue;
             }
 
-            // Close popover
-            await page.keyboard.press('Escape');
-            await page.waitForTimeout(1000);
+            if (!avatarCard.isActive) {
+                console.log(`      📌 Selecting Avatar card "${avatarCard.label}" at [${avatarCard.cx}, ${avatarCard.cy}]...`);
+                await page.mouse.click(avatarCard.cx, avatarCard.cy);
+                await page.waitForTimeout(500);
+            } else {
+                console.log(`      📌 Avatar card "${avatarCard.label}" already active in detail pane.`);
+            }
 
-            // Verify chip actually appeared in prompt bar
+            // Step 4: Wait for <flow-add-menu-detail-pane> button.detail-add-to-prompt-btn & click via trusted mouse click
+            const addClicked = await this._clickDetailAddToPromptButton(page, 4500);
+            if (!addClicked) {
+                console.warn(`      ⚠️ "Add to prompt" button not found for Avatar "${targetAvatar}" (attempt ${attempt}/3)`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                continue;
+            }
+            console.log(`      🖱️ Clicked "Add to prompt" button for Avatar "${targetAvatar}"!`);
+            await page.waitForTimeout(800);
+
+            // Step 5: Verify <flow-likeness-ingredient-chip> actually appeared in prompt bar
             const afterAttach = await this._checkPromptBarAttachments(page, targetAvatar);
             if (afterAttach.hasAvatar || afterAttach.totalCount > beforeAttach.totalCount) {
                 attached = true;
@@ -2544,7 +2595,7 @@ export class GoogleFxFlowTool extends BaseTool {
 
         this._avatarAttachedInProject = true;
         console.log(`      ✨ SUCCESS: Avatar ("${targetAvatar}") confirmed in prompt bar!`);
-        await page.waitForTimeout(800);
+        await page.waitForTimeout(600);
     }
 
     async _logChatReplies(page, context = 'Chat') {
