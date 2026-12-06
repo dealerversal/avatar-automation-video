@@ -21,11 +21,18 @@ let sharedContext = null;
 let isInitializing = false;
 let sharedProjectPage = null;
 let activeProjectSessionId = null;
+let activeProjectUrl = null;
 let lastExtractedFramePath = null;
 let lastExtractedFrameUrl = null;
 let lastUploadedStoryboardFilename = null;
 let lastUploadedStoryboardUrl = null;
 const diagnosedPages = new WeakSet();
+
+function normalizeProjectUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+    const m = url.trim().match(/^(https?:\/\/[^/]+\/project\/[^/?#]+)/i);
+    return m ? m[1] : null;
+}
 
 export function isTargetClosedError(err) {
     const msg = String(err?.message || err || '').toLowerCase();
@@ -44,6 +51,7 @@ export function isTargetClosedError(err) {
 export async function closeSharedContext() {
     sharedProjectPage = null;
     activeProjectSessionId = null;
+    activeProjectUrl = null;
     lastUploadedStoryboardFilename = null;
     lastUploadedStoryboardUrl = null;
     await generationStreamManager.clearContext().catch(() => {});
@@ -423,11 +431,12 @@ export class GoogleFxFlowTool extends BaseTool {
         return str;
     }
 
-    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, isFirstScene = true, sessionId = null }) {
+    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, isFirstScene = true, sessionId = null, projectUrl = null }) {
         let cleanPrompt = this._cleanPromptText(prompt);
         const cleanFallbackFullPrompt = fallbackFullPrompt ? this._cleanPromptText(fallbackFullPrompt) : null;
         const effectiveMediaUrl = mediaUrl || imageUrl || null;
         const effectiveSessionId = sessionId ? String(sessionId).trim() : null;
+        const requestedProjectUrl = normalizeProjectUrl(projectUrl);
         const isDifferentSession = Boolean(effectiveSessionId && activeProjectSessionId && effectiveSessionId !== activeProjectSessionId);
         if (isDifferentSession) {
             console.log(`\n🆕 [NEW SESSION] Session changed (${activeProjectSessionId} → ${effectiveSessionId}) — resetting previous project session state for a fresh Flow project.`);
@@ -436,8 +445,15 @@ export class GoogleFxFlowTool extends BaseTool {
             }
             sharedProjectPage = null;
             activeProjectSessionId = null;
+            activeProjectUrl = null;
             lastUploadedStoryboardFilename = null;
             lastUploadedStoryboardUrl = null;
+        }
+        // Locked target project URL for this video run (provided by backend OR remembered from Scene 1).
+        // Whenever targetProjectUrl exists, NEVER click "New Project" — ALWAYS reuse or directly re-open it!
+        let targetProjectUrl = requestedProjectUrl || (!isDifferentSession ? normalizeProjectUrl(activeProjectUrl) : null);
+        if (targetProjectUrl) {
+            activeProjectUrl = targetProjectUrl;
         }
         const effectiveStoryboardUrl = storyboardUrl || (sceneNumber === 1 ? effectiveMediaUrl : lastUploadedStoryboardUrl) || null;
         const effectiveAvatarName = (avatarName && String(avatarName).trim()) || 'me';
@@ -550,8 +566,14 @@ export class GoogleFxFlowTool extends BaseTool {
             let canReuseProjectPage = false;
             try {
                 const hasOpenProject = Boolean(sharedProjectPage && !sharedProjectPage.isClosed() && sharedProjectPage.url().includes('/project/'));
+                const openBaseUrl = hasOpenProject ? normalizeProjectUrl(sharedProjectPage.url()) : null;
+                const matchesTargetUrl = !targetProjectUrl || !openBaseUrl || openBaseUrl === targetProjectUrl;
                 const isSameSessionOrFollowup = !effectiveSessionId || !activeProjectSessionId || effectiveSessionId === activeProjectSessionId;
-                canReuseProjectPage = hasOpenProject && isSameSessionOrFollowup && (sceneNumber > 1 || Boolean(effectiveSessionId && activeProjectSessionId === effectiveSessionId));
+                canReuseProjectPage = hasOpenProject && matchesTargetUrl && isSameSessionOrFollowup && (
+                    sceneNumber > 1 ||
+                    Boolean(targetProjectUrl) ||
+                    Boolean(effectiveSessionId && activeProjectSessionId === effectiveSessionId)
+                );
             } catch {
                 sharedProjectPage = null;
                 canReuseProjectPage = false;
@@ -559,8 +581,21 @@ export class GoogleFxFlowTool extends BaseTool {
 
             if (canReuseProjectPage) {
                 try {
+                    const reusedBaseUrl = normalizeProjectUrl(sharedProjectPage.url()) || targetProjectUrl;
+                    if (reusedBaseUrl) {
+                        targetProjectUrl = reusedBaseUrl;
+                        activeProjectUrl = reusedBaseUrl;
+                    }
                     console.log(`\n♻️  [SAME SESSION] Reusing existing open project editor (${sharedProjectPage.url()}) — NO new project created!`);
                     page = this._attachPageDiagnostics(sharedProjectPage);
+
+                    // If page drifted to a sub-route like /edit/..., navigate cleanly back to the same base project URL
+                    if (reusedBaseUrl && page.url().includes('/edit/')) {
+                        console.log(`      ↩️ Returning from edit view back to same project editor: ${reusedBaseUrl}...`);
+                        await page.goto(reusedBaseUrl, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
+                        await page.waitForTimeout(2000);
+                        await this._dismissOverlays(page);
+                    }
 
                     // In same open project, Scene 1's storyboard is already in the Flow project media library
                     attachmentSpec.storyboardUploadedInProject = Boolean(sceneNumber > 1 || lastUploadedStoryboardFilename);
@@ -627,14 +662,28 @@ export class GoogleFxFlowTool extends BaseTool {
                     // and explicitly calls POST /api/fx-flow/finalize-session.
                     if (page && !page.isClosed() && page.url().includes('/project/')) {
                         sharedProjectPage = page;
+                        const baseUrl = normalizeProjectUrl(page.url());
+                        if (baseUrl) {
+                            targetProjectUrl = baseUrl;
+                            activeProjectUrl = baseUrl;
+                        }
                         if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
                     }
                 } catch (reuseErr) {
                     if (!isTargetClosedError(reuseErr)) {
                         throw reuseErr;
                     }
-                    console.warn(`\n⚠️ [GoogleFX] Shared project page/browser closed during reuse (${reuseErr.message}) — rebuilding browser & falling back to fresh project recovery...`);
+                    // Preserve project URL & session metadata across browser context rebuild so we RE-OPEN the exact same project!
+                    const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
+                    const preservedStoryboardUrl = lastUploadedStoryboardUrl || effectiveStoryboardUrl;
+                    const preservedStoryboardFilename = lastUploadedStoryboardFilename;
+                    console.warn(`\n⚠️ [GoogleFX] Shared project page/browser closed during reuse (${reuseErr.message}) — rebuilding browser & RE-OPENING SAME project (${preservedProjectUrl || 'new'})...`);
                     await closeSharedContext();
+                    activeProjectUrl = preservedProjectUrl;
+                    targetProjectUrl = preservedProjectUrl;
+                    activeProjectSessionId = effectiveSessionId;
+                    lastUploadedStoryboardUrl = preservedStoryboardUrl;
+                    lastUploadedStoryboardFilename = preservedStoryboardFilename;
                     sharedProjectPage = null;
                     page = null;
                     result = null;
@@ -642,12 +691,14 @@ export class GoogleFxFlowTool extends BaseTool {
             }
 
             if (!result) {
-            // ── Scene 1 (or fallback after closed reused page): Full new project flow ──
+            // ── Scene 1 OR Same-Project Direct URL Recovery (if browser restarted/closed) ──
+            let reopenedExistingProject = false;
 
             console.log(`\n[1/5] 🚀 Getting shared browser context...`);
             context = await this._getSharedContext();
 
-            // 2. Always click "New Project" button first (with multi-attempt recovery if page/context closes)
+            // 2. Open EXISTING targetProjectUrl if known (NEVER create a new project on retry/next scene!),
+            //    or click "New Project" ONLY for a genuinely brand-new Scene 1 run.
             const MAX_PROJECT_ATTEMPTS = 3;
             result = null;
 
@@ -657,12 +708,22 @@ export class GoogleFxFlowTool extends BaseTool {
                         try {
                             page = await this._acquirePage(context);
                         } catch (ctxErr) {
+                            const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
+                            const preservedStoryboardUrl = lastUploadedStoryboardUrl || effectiveStoryboardUrl;
+                            const preservedStoryboardFilename = lastUploadedStoryboardFilename;
                             console.warn(`[GoogleFX] ⚠️ Context error acquiring page (${ctxErr.message}), restarting browser context...`);
                             await closeSharedContext();
+                            activeProjectUrl = preservedProjectUrl;
+                            targetProjectUrl = preservedProjectUrl;
+                            activeProjectSessionId = effectiveSessionId;
+                            lastUploadedStoryboardUrl = preservedStoryboardUrl;
+                            lastUploadedStoryboardFilename = preservedStoryboardFilename;
                             context = await this._getSharedContext();
                             page = await this._acquirePage(context);
                         }
                     }
+
+                    const existingUrlToReuse = targetProjectUrl || activeProjectUrl;
 
                     if (projectAttempt > 1) {
                         console.log(`\n🔄 [GoogleFX] [RETRY ATTEMPT ${projectAttempt}/${MAX_PROJECT_ATTEMPTS}] Retrying in SAME session / project editor...`);
@@ -670,6 +731,15 @@ export class GoogleFxFlowTool extends BaseTool {
                             console.log(`      ♻️  Reusing active project URL: ${page.url()} (no new project)`);
                             sharedProjectPage = page;
                             await this._dismissOverlays(page);
+                        } else if (existingUrlToReuse) {
+                            if (page && !page.isClosed()) await page.close().catch(() => {});
+                            page = await this._acquirePage(context);
+                            console.log(`      ♻️  [SAME PROJECT RECOVERY] Re-opening existing project URL directly: ${existingUrlToReuse} (NO new project created!)`);
+                            await page.goto(existingUrlToReuse, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
+                            await page.waitForTimeout(3000);
+                            await this._dismissOverlays(page);
+                            reopenedExistingProject = true;
+                            sharedProjectPage = page;
                         } else {
                             if (page && !page.isClosed()) await page.close().catch(() => {});
                             page = await this._acquirePage(context);
@@ -679,8 +749,27 @@ export class GoogleFxFlowTool extends BaseTool {
                             await this._createNewProject(page, false);
                             sharedProjectPage = page;
                         }
+                    } else if (existingUrlToReuse) {
+                        // DIRECT RE-OPEN OF EXISTING FLOW PROJECT — NEVER CREATE A NEW PROJECT ON RETRY OR NEXT SCENE!
+                        console.log(`\n[2/6] ♻️  [SAME PROJECT RECOVERY] Re-opening existing Flow project directly: ${existingUrlToReuse} (NO new project created!)`);
+                        await page.goto(existingUrlToReuse, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
+                        await page.waitForTimeout(3000);
+                        await this._dismissOverlays(page);
+                        const currentUrl = page.url();
+                        console.log(`      ✅ Existing project loaded: ${currentUrl}`);
+
+                        if (currentUrl.includes('accounts.google.com') || currentUrl.includes('signin') || currentUrl.includes('accountchooser')) {
+                            throw new Error(
+                                'Google session expired — browser was redirected to login page. ' +
+                                'Please open the browser profile manually, log in to labs.google/fx/tools/flow, ' +
+                                'then retry the request.'
+                            );
+                        }
+
+                        reopenedExistingProject = true;
+                        sharedProjectPage = page;
                     } else {
-                        // Initial navigation to Google FX Flow
+                        // Brand-new Scene 1 run (no existing projectUrl yet)
                         console.log(`\n[2/6] 🌍 Navigating to ${GOOGLE_FX_URL} ...`);
                         await page.goto(GOOGLE_FX_URL, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
                         await page.waitForTimeout(2500);
@@ -703,11 +792,11 @@ export class GoogleFxFlowTool extends BaseTool {
                         }
                         sharedProjectPage = page;
                     }
-                    let projectUrl = page.url();
-                    console.log(`      ✅ Project active: ${projectUrl}`);
+                    let currentProjectUrl = page.url();
+                    console.log(`      ✅ Project active: ${currentProjectUrl}`);
 
                     // Auto-handle OAuth consent screen / account chooser if redirected to accounts.google.com
-                    if (projectUrl.includes('accounts.google.com') || projectUrl.includes('signin') || projectUrl.includes('oauth')) {
+                    if (currentProjectUrl.includes('accounts.google.com') || currentProjectUrl.includes('signin') || currentProjectUrl.includes('oauth')) {
                         console.log(`      ⚠️ Redirected to Google account chooser / authorization screen...`);
                         try {
                             const accountItem = await page.$('li[data-identifier], div[data-identifier], [data-email], ul > li:has(img), button:has-text("Continue"), button:has-text("Confirm")');
@@ -721,21 +810,40 @@ export class GoogleFxFlowTool extends BaseTool {
                         console.log(`      ⏳ Waiting up to 25s for redirect back to Google Flow...`);
                         await page.waitForURL(url => !url.href.includes('accounts.google.com') && !url.href.includes('signin'), { timeout: 25000 }).catch(() => {});
                         await page.waitForTimeout(3000);
-                        projectUrl = page.url();
-                        console.log(`      ✅ URL after account selection: ${projectUrl}`);
+                        currentProjectUrl = page.url();
+                        console.log(`      ✅ URL after account selection: ${currentProjectUrl}`);
                     }
 
-                    // If redirected to home/dashboard rather than project editor, ensure we enter/create a project
+                    // If redirected to home/dashboard rather than project editor:
+                    // - If existingUrlToReuse is known -> re-navigate directly to existingUrlToReuse (NEVER create a new project!)
+                    // - Otherwise -> create new project for Scene 1.
                     if (!page.url().includes('/project/')) {
-                        console.log(`      ➕ Not yet inside project editor (${page.url()}) — clicking New Project to enter...`);
-                        await this._createNewProject(page, false);
-                        projectUrl = page.url();
-                        console.log(`      ✅ Project URL confirmed: ${projectUrl}`);
+                        if (existingUrlToReuse) {
+                            console.log(`      ♻️ Not inside project editor (${page.url()}) — navigating directly to existing project ${existingUrlToReuse} (NEVER creating new project)...`);
+                            await page.goto(existingUrlToReuse, { waitUntil: 'domcontentloaded', timeout: config.browser.timeoutMs });
+                            await page.waitForTimeout(3000);
+                            await this._dismissOverlays(page);
+                            reopenedExistingProject = true;
+                        } else {
+                            console.log(`      ➕ Not yet inside project editor (${page.url()}) — clicking New Project to enter...`);
+                            await this._createNewProject(page, false);
+                        }
+                        currentProjectUrl = page.url();
+                        console.log(`      ✅ Project URL confirmed: ${currentProjectUrl}`);
                     }
 
-                    // Session check after project creation
-                    if (projectUrl.includes('accounts.google.com') || projectUrl.includes('signin')) {
+                    // Session check after project creation/recovery
+                    if (currentProjectUrl.includes('accounts.google.com') || currentProjectUrl.includes('signin')) {
                         throw new Error('Google session requires login in browser. Please select account/log in in the open browser window.');
+                    }
+
+                    // Lock the canonical base project URL for all retries & subsequent scenes!
+                    const canonicalBaseUrl = normalizeProjectUrl(currentProjectUrl);
+                    if (canonicalBaseUrl) {
+                        targetProjectUrl = canonicalBaseUrl;
+                        activeProjectUrl = canonicalBaseUrl;
+                        if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
+                        console.log(`      🔒 Locked Flow Project URL for this video session: ${canonicalBaseUrl}`);
                     }
 
                     // 2b. Ensure "All Media" tab is active
@@ -746,11 +854,13 @@ export class GoogleFxFlowTool extends BaseTool {
                     console.log(`\n[3b/7] 🤖 Enabling Agent mode...`);
                     await this._enableAgentMode(page);
 
-                    // 4. Upload required reference image(s) + add account Avatar to prompt — with internal retry (max 2 retries)
-                    // Note: Brand-new project starts empty, so mark uploads fresh for this project.
-                    attachmentSpec.storyboardUploadedInProject = false;
+                    // 4. Upload/attach required reference image(s) + add account Avatar to prompt — with internal retry (max 2 retries)
+                    // If we re-opened an existing Flow project, Scene 1's storyboard is ALREADY inside its media library!
+                    attachmentSpec.storyboardUploadedInProject = reopenedExistingProject;
                     attachmentSpec.lastFrameUploadedInScene = false;
-                    attachmentSpec.storyboardFilename = null;
+                    if (!reopenedExistingProject) {
+                        attachmentSpec.storyboardFilename = null;
+                    }
                     attachmentSpec.lastFrameFilename = null;
                     attachmentSpec.uploadedMediaUrls = [];
                     this._mediaUploadedInCurrentProject = false;
@@ -828,12 +938,21 @@ export class GoogleFxFlowTool extends BaseTool {
                     await page.waitForTimeout(600);
                     let promptToSubmit = cleanPrompt;
                     if (sceneNumber > 1) {
-                        // Fresh-project fallback for Scene 2+ has no prior chat history, so include fallbackFullPrompt if provided
-                        const baseFallback = cleanFallbackFullPrompt || cleanPrompt;
-                        if (baseFallback && !new RegExp(`Generate\\s+the\\s+Scene\\s+${sceneNumber}\\s+video\\s+now`, 'i').test(baseFallback)) {
-                            promptToSubmit = `${baseFallback.trim()}\n\n${nextSceneContinuationLine}`;
+                        if (reopenedExistingProject) {
+                            // Re-opened the SAME existing Flow project (it still has Scene 1 chat history!) — keep concise continuation prompt
+                            const isAlreadyConciseNextScenePrompt =
+                                cleanPrompt &&
+                                cleanPrompt.length <= 4000 &&
+                                new RegExp(`^Generate\\s+the\\s+Scene\\s+${sceneNumber}\\s+video\\s+now`, 'i').test(cleanPrompt);
+                            promptToSubmit = isAlreadyConciseNextScenePrompt ? cleanPrompt : nextSceneContinuationLine;
                         } else {
-                            promptToSubmit = baseFallback || nextSceneContinuationLine;
+                            // Genuine fresh-project fallback (no prior chat history)
+                            const baseFallback = cleanFallbackFullPrompt || cleanPrompt;
+                            if (baseFallback && !new RegExp(`Generate\\s+the\\s+Scene\\s+${sceneNumber}\\s+video\\s+now`, 'i').test(baseFallback)) {
+                                promptToSubmit = `${baseFallback.trim()}\n\n${nextSceneContinuationLine}`;
+                            } else {
+                                promptToSubmit = baseFallback || nextSceneContinuationLine;
+                            }
                         }
                     }
                     console.log(`      ⌨️ Submitting prompt into generation bar (${promptToSubmit.length} chars): "${promptToSubmit.slice(0, 300)}${promptToSubmit.length > 300 ? '...' : ''}"...`);
@@ -864,8 +983,16 @@ export class GoogleFxFlowTool extends BaseTool {
                 } catch (projErr) {
                     console.warn(`\n⚠️ [GoogleFX] Generation error in current project: ${projErr.message}`);
                     if (isTargetClosedError(projErr) && projectAttempt < MAX_PROJECT_ATTEMPTS) {
-                        console.warn(`      🔄 Browser/page closed on attempt ${projectAttempt}/${MAX_PROJECT_ATTEMPTS} — tearing down dead context & recovering...`);
+                        const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
+                        const preservedStoryboardUrl = lastUploadedStoryboardUrl || effectiveStoryboardUrl;
+                        const preservedStoryboardFilename = lastUploadedStoryboardFilename;
+                        console.warn(`      🔄 Browser/page closed on attempt ${projectAttempt}/${MAX_PROJECT_ATTEMPTS} — tearing down dead context & recovering into SAME project (${preservedProjectUrl || 'new'})...`);
                         await closeSharedContext();
+                        activeProjectUrl = preservedProjectUrl;
+                        targetProjectUrl = preservedProjectUrl;
+                        activeProjectSessionId = effectiveSessionId;
+                        lastUploadedStoryboardUrl = preservedStoryboardUrl;
+                        lastUploadedStoryboardFilename = preservedStoryboardFilename;
                         sharedProjectPage = null;
                         page = null;
                         await new Promise((r) => setTimeout(r, 2000));
@@ -885,15 +1012,25 @@ export class GoogleFxFlowTool extends BaseTool {
                 throw new Error('[GoogleFX] ❌ Failed to generate video across all project attempts.');
             }
 
+            const resolvedFinalProjectUrl =
+                normalizeProjectUrl(page && !page.isClosed() ? page.url() : null) ||
+                targetProjectUrl ||
+                activeProjectUrl ||
+                null;
+            if (resolvedFinalProjectUrl) {
+                activeProjectUrl = resolvedFinalProjectUrl;
+            }
+
             totalMs = Date.now() - execStart;
             console.log('\n' + '─'.repeat(60));
             console.log(`✅  [GoogleFxFlowTool] GENERATION COMPLETED!`);
-            console.log(`⏱️   Time      : ${totalMs}ms`);
-            console.log(`🎥  Video URL : ${result.videoUrl || 'N/A'}`);
-            console.log(`🖼️   Image URL : ${result.imageUrl || 'N/A'}`);
+            console.log(`⏱️   Time       : ${totalMs}ms`);
+            console.log(`🔗  Project URL: ${resolvedFinalProjectUrl || 'N/A'}`);
+            console.log(`🎥  Video URL  : ${result.videoUrl || 'N/A'}`);
+            console.log(`🖼️   Image URL  : ${result.imageUrl || 'N/A'}`);
             console.log(`📦  Total Assets: ${result.mediaUrls ? result.mediaUrls.length : 0}`);
             console.log('─'.repeat(60) + '\n');
-            logger.info(`[GoogleFxFlowTool] Completed in ${totalMs}ms`);
+            logger.info(`[GoogleFxFlowTool] Completed in ${totalMs}ms (projectUrl: ${resolvedFinalProjectUrl || 'n/a'})`);
 
             // Immediately mark job as COMPLETED in MongoDB so status polling returns completed without delay
             if (itemId) {
@@ -910,6 +1047,7 @@ export class GoogleFxFlowTool extends BaseTool {
                             $set: {
                                 status: 'completed',
                                 genratedUrl: finalGenUrl,
+                                projectUrl: resolvedFinalProjectUrl,
                                 result: {
                                     videoUrl: isVideoType ? primaryVideoUrl : null,
                                     imageUrl: type === 'image' ? primaryImageUrl : null,
@@ -919,6 +1057,8 @@ export class GoogleFxFlowTool extends BaseTool {
                                     downloadUrl: result.downloadUrl || null,
                                     filename: result.filename || null,
                                     mediaUrls: result.mediaUrls || [],
+                                    projectUrl: resolvedFinalProjectUrl,
+                                    lastFrameUrl: result.lastFrameUrl || null,
                                     text: result.text || '',
                                     rawHtml: result.html || '',
                                 },
@@ -928,7 +1068,7 @@ export class GoogleFxFlowTool extends BaseTool {
                             },
                         }
                     );
-                    console.log(`      💾 [GoogleFX] Job "${itemId}" status updated to COMPLETED in MongoDB.`);
+                    console.log(`      💾 [GoogleFX] Job "${itemId}" status updated to COMPLETED in MongoDB (projectUrl: ${resolvedFinalProjectUrl || 'n/a'}).`);
                 } catch (dbErr) {
                     console.warn(`      ⚠️ Warning updating completion status in DB: ${dbErr.message}`);
                 }
@@ -939,6 +1079,7 @@ export class GoogleFxFlowTool extends BaseTool {
                 type,
                 prompt: cleanPrompt,
                 settings,
+                projectUrl: resolvedFinalProjectUrl,
                 ...result,
                 duration_ms: totalMs,
             };
@@ -949,20 +1090,20 @@ export class GoogleFxFlowTool extends BaseTool {
             this._currentSceneAttachmentSpec = null;
             generationStreamManager.clearActiveJob(itemId);
 
-            // NEVER close browser or discard sharedProjectPage here — even after the last scene!
+            // NEVER close browser or discard sharedProjectPage / activeProjectUrl here — even after the last scene!
             // Backend runs Vision Consistency QA AFTER this job returns; if QA fails, backend retries
-            // the scene and MUST reuse this exact open Flow project. Browser close & server restart
-            // happen ONLY when backend explicitly calls POST /api/fx-flow/finalize-session (or after idle safety timeout).
+            // the scene and MUST reuse this exact Flow project (either open tab OR direct projectUrl re-open).
+            // Browser close & server restart happen ONLY when backend explicitly calls POST /api/fx-flow/finalize-session.
             if (page && !page.isClosed() && page.url().includes('/project/')) {
                 sharedProjectPage = page;
+                const baseUrl = normalizeProjectUrl(page.url());
+                if (baseUrl) activeProjectUrl = baseUrl;
                 if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
-                console.log(`      📌 [SAME PROJECT KEPT OPEN] Preserving active Flow project (${page.url()}) for consistency QA / retry / next scene (session: ${activeProjectSessionId || 'default'}).`);
+                console.log(`      📌 [SAME PROJECT KEPT OPEN] Preserving active Flow project (${activeProjectUrl || page.url()}) for consistency QA / retry / next scene (session: ${activeProjectSessionId || 'default'}).`);
             } else {
                 sharedProjectPage = null;
-                activeProjectSessionId = null;
-                lastUploadedStoryboardFilename = null;
-                lastUploadedStoryboardUrl = null;
-                console.log(`      ⚠️ Browser page closed or not inside a project — cleared stale project page reference.`);
+                // Keep activeProjectUrl + activeProjectSessionId + lastUploadedStoryboardUrl so any retry re-opens the EXACT SAME project URL!
+                console.log(`      📌 [PROJECT URL PRESERVED] Tab unavailable, keeping projectUrl (${activeProjectUrl || 'none'}) for direct same-project recovery on next retry/scene.`);
             }
         }
     }

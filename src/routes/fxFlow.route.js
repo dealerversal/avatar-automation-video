@@ -45,6 +45,7 @@ const generateAvatarSchema = Joi.object({
     previousSceneLastFrameUrl: Joi.string().uri().optional().allow(null, ''),
     isFirstScene: Joi.boolean().optional().default(true),
     sessionId: Joi.string().optional().allow(null, ''),
+    projectUrl: Joi.string().uri().optional().allow(null, ''),
 }).unknown(true);
 
 /**
@@ -83,6 +84,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
     const previousSceneLastFrameUrl = value.previousSceneLastFrameUrl || null;
     const isFirstScene = value.isFirstScene !== false && sceneNumber === 1;
     const sessionId = value.sessionId ? String(value.sessionId).trim() : null;
+    const projectUrl = value.projectUrl ? String(value.projectUrl).trim() : null;
     const itemId = `gen_${uuidv4().replace(/-/g, '').substring(0, 12)}`;
 
     console.log('\n' + '📥 '.repeat(25));
@@ -119,6 +121,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             previousSceneLastFrameUrl,
             isFirstScene,
             sessionId,
+            projectUrl,
             status: 'pending',
             retryCount: 0,
             result: {
@@ -152,6 +155,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             previousSceneLastFrameUrl,
             isFirstScene,
             sessionId,
+            projectUrl,
             retryCount: 0,
             proxy, // forwarded to Playwright launchOptions
         });
@@ -328,6 +332,7 @@ router.get(['/status', '/status/:itemId'], async (req, res) => {
             avatarName: job.avatarName || 'me',
             retryCount: job.retryCount || 0,
             genratedUrl,
+            projectUrl: job.result?.projectUrl || job.projectUrl || null,
             lastFrameUrl: job.result?.lastFrameUrl || null,
             settings: job.settings,
             request_id: requestId,

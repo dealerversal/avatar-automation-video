@@ -44,6 +44,7 @@ class GenerationQueue {
         const previousSceneLastFrameUrl = currentJobData.previousSceneLastFrameUrl || null;
         const isFirstScene = currentJobData.isFirstScene !== false && sceneNumber === 1;
         const sessionId = currentJobData.sessionId || null;
+        const projectUrl = currentJobData.projectUrl || null;
 
         console.log('\n' + '═'.repeat(60));
         console.log(`⚙️  [Queue Worker] Processing Scene Creation Job: ${itemId}`);
@@ -72,7 +73,7 @@ class GenerationQueue {
 
             // Get automation tool
             const tool = registry.getTool('google_fx_flow');
-            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene, sessionId });
+            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene, sessionId, projectUrl });
 
             const durationMs = Date.now() - startTime;
             const isVideoType = type === 'video' || type === 'avatar_video';
@@ -96,6 +97,7 @@ class GenerationQueue {
                     $set: {
                         status: 'completed',
                         genratedUrl: isVideoType ? (result.r2Url || primaryVideoUrl || '') : (result.r2Url || primaryImageUrl || ''),
+                        projectUrl: result.projectUrl || projectUrl || null,
                         result: {
                             videoUrl: isVideoType ? (result.r2Url || primaryVideoUrl) : null,
                             imageUrl: isVideoType ? null : (result.r2Url || primaryImageUrl),
@@ -105,6 +107,7 @@ class GenerationQueue {
                             downloadUrl: result.downloadUrl || null,
                             filename: result.filename || null,
                             mediaUrls: result.mediaUrls || [],
+                            projectUrl: result.projectUrl || projectUrl || null,
                             lastFrameUrl: result.lastFrameUrl || null,
                             text: result.text || '',
                             rawHtml: result.html || '',
@@ -293,6 +296,7 @@ class GenerationQueue {
                     previousSceneLastFrameUrl: job.previousSceneLastFrameUrl || null,
                     isFirstScene: job.isFirstScene !== false && (job.sceneNumber || 1) === 1,
                     sessionId: job.sessionId || null,
+                    projectUrl: job.projectUrl || job.result?.projectUrl || null,
                     retryCount: job.retryCount || 0,
                 };
 
