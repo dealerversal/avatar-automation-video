@@ -57,7 +57,7 @@ const generateAvatarSchema = Joi.object({
  *   2. Enable Agent mode
  *   3. Add account avatar ("me") to prompt
  *   4. Upload reference image (mediaUrl/imageUrl), wait for upload to finish, add to prompt
- *   5. Open Agent Settings → configure (aspect ratio, model, duration, confirm=Never) → Save
+ *   5. Open Agent Settings → configure (aspect ratio, model, confirm=Never; duration auto-decided from voiceover) → Save
  *   6. Submit prompt → monitor generation → return result
  */
 const handleGenerateAvatarVideo = async (req, res) => {
