@@ -460,12 +460,12 @@ export class GoogleFxFlowTool extends BaseTool {
         const actualGenType = type === 'avatar_video' ? 'video' : type;
         const execStart = Date.now();
 
-        // Always ensure Scene 1 prompt ends with generation command + auto-duration & zero-missed-word directive
-        if (sceneNumber === 1 && cleanPrompt && !/GENERATE\s+SCENE\s+1\s+VIDEO\s+NOW/i.test(cleanPrompt)) {
-            cleanPrompt = `${cleanPrompt.trim()}\n\nGENERATE SCENE 1 VIDEO NOW. Automatically decide Scene 1's duration based on Scene 1's assigned voiceover length so the entire voiceover is delivered naturally — speak EVERY SINGLE WORD of the voiceover verbatim and do NOT miss, skip, cut off, or alter even a single word.`;
+        // Always append "GENERATE SCENE 1 VIDEO NOW." at the end of Scene 1 prompt
+        if (sceneNumber === 1 && cleanPrompt && !/GENERATE\s+SCENE\s+1\s+VIDEO\s+NOW\.?\s*$/i.test(cleanPrompt)) {
+            cleanPrompt = `${cleanPrompt.trim()}\n\nGENERATE SCENE 1 VIDEO NOW.`;
         }
 
-        const nextSceneContinuationLine = `Generate the Scene ${sceneNumber} video now, using the storyboard image and the final frame of the previous scene as the continuation reference. Refer to the reference image included in the images. Automatically decide Scene ${sceneNumber}'s duration based on Scene ${sceneNumber}'s assigned voiceover length so the entire voiceover fits naturally without rushing or cutting off. Speak EVERY SINGLE WORD of Scene ${sceneNumber}'s assigned voiceover verbatim — do NOT miss, skip, swallow, alter, or cut off even a single word of the voiceover.`;
+        const nextSceneContinuationLine = `Generate the Scene ${sceneNumber} video now, using the storyboard image and the final frame of the previous scene as the continuation reference. Refer to the reference image included in the images.`;
 
         // ── Proxy handling: if proxy not provided, load from DB; if changed, restart context ──
         let effectiveProxy = proxy;
