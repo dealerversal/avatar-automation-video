@@ -43,6 +43,7 @@ const generateAvatarSchema = Joi.object({
     sceneNumber: Joi.number().integer().min(1).optional().default(1),
     totalScenes: Joi.number().integer().min(1).optional().default(1),
     previousSceneLastFrameUrl: Joi.string().uri().optional().allow(null, ''),
+    previousSceneVideoUrl: Joi.string().uri().optional().allow(null, ''),
     isFirstScene: Joi.boolean().optional().default(true),
     sessionId: Joi.string().optional().allow(null, ''),
     projectUrl: Joi.string().uri().optional().allow(null, ''),
@@ -82,6 +83,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
     const sceneNumber = value.sceneNumber || 1;
     const totalScenes = value.totalScenes || 1;
     const previousSceneLastFrameUrl = value.previousSceneLastFrameUrl || null;
+    const previousSceneVideoUrl = value.previousSceneVideoUrl || null;
     const isFirstScene = value.isFirstScene !== false && sceneNumber === 1;
     const sessionId = value.sessionId ? String(value.sessionId).trim() : null;
     const projectUrl = value.projectUrl ? String(value.projectUrl).trim() : null;
@@ -119,6 +121,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             sceneNumber,
             totalScenes,
             previousSceneLastFrameUrl,
+            previousSceneVideoUrl,
             isFirstScene,
             sessionId,
             projectUrl,
@@ -153,6 +156,7 @@ const handleGenerateAvatarVideo = async (req, res) => {
             sceneNumber,
             totalScenes,
             previousSceneLastFrameUrl,
+            previousSceneVideoUrl,
             isFirstScene,
             sessionId,
             projectUrl,

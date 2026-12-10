@@ -61,12 +61,14 @@ async function run() {
     for (let sceneNum = 2; sceneNum <= TOTAL_SCENES; sceneNum++) {
         const prevResult = sceneResults[sceneNum - 2];
         const prevLastFrame = prevResult?.lastFramePath || prevResult?.lastFrameUrl || null;
+        const prevVideo = prevResult?.localVideoPath || prevResult?.videoUrl || prevResult?.r2Url || null;
 
         const sceneItemId = `test_scene${sceneNum}_${Date.now()}`;
         console.log(`\n========================================`);
         console.log(`🎬 RUNNING SCENE ${sceneNum} (totalScenes: ${TOTAL_SCENES}, sceneNumber: ${sceneNum})`);
         console.log(`========================================`);
         console.log(`Passing Scene ${sceneNum - 1} Last Frame to Scene ${sceneNum}: ${prevLastFrame}`);
+        console.log(`Passing Scene ${sceneNum - 1} Video Ref  to Scene ${sceneNum}: ${prevVideo || '(Flow Videos tab)'}`);
 
         const scenePrompt = `Generate the Scene ${sceneNum} video now, using the storyboard image and the final frame of the previous scene as the continuation reference. Refer to the reference image included in the images.`;
 
@@ -80,6 +82,7 @@ async function run() {
             totalScenes: TOTAL_SCENES,
             isFirstScene: false,
             previousSceneLastFrameUrl: prevLastFrame,
+            previousSceneVideoUrl: prevVideo,
         });
 
         console.log(`\n✅ SCENE ${sceneNum} COMPLETED!`);

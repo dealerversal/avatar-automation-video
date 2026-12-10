@@ -24,6 +24,8 @@ let activeProjectSessionId = null;
 let activeProjectUrl = null;
 let lastExtractedFramePath = null;
 let lastExtractedFrameUrl = null;
+let lastGeneratedVideoPath = null;
+let lastGeneratedVideoUrl = null;
 let lastUploadedStoryboardFilename = null;
 let lastUploadedStoryboardUrl = null;
 const diagnosedPages = new WeakSet();
@@ -52,6 +54,8 @@ export async function closeSharedContext() {
     sharedProjectPage = null;
     activeProjectSessionId = null;
     activeProjectUrl = null;
+    lastGeneratedVideoPath = null;
+    lastGeneratedVideoUrl = null;
     lastUploadedStoryboardFilename = null;
     lastUploadedStoryboardUrl = null;
     await generationStreamManager.clearContext().catch(() => {});
@@ -431,7 +435,7 @@ export class GoogleFxFlowTool extends BaseTool {
         return str;
     }
 
-    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, isFirstScene = true, sessionId = null, projectUrl = null }) {
+    async execute({ itemId, prompt, fallbackFullPrompt = null, type = 'avatar_video', settings = {}, mediaUrl = null, imageUrl = null, storyboardUrl = null, avatarName = null, proxy = null, sceneNumber = 1, totalScenes = 1, previousSceneLastFrameUrl = null, previousSceneVideoUrl = null, isFirstScene = true, sessionId = null, projectUrl = null }) {
         let cleanPrompt = this._cleanPromptText(prompt);
         const cleanFallbackFullPrompt = fallbackFullPrompt ? this._cleanPromptText(fallbackFullPrompt) : null;
         const effectiveMediaUrl = mediaUrl || imageUrl || null;
@@ -446,6 +450,8 @@ export class GoogleFxFlowTool extends BaseTool {
             sharedProjectPage = null;
             activeProjectSessionId = null;
             activeProjectUrl = null;
+            lastGeneratedVideoPath = null;
+            lastGeneratedVideoUrl = null;
             lastUploadedStoryboardFilename = null;
             lastUploadedStoryboardUrl = null;
         }
@@ -515,9 +521,12 @@ export class GoogleFxFlowTool extends BaseTool {
 
         // ── Resolve & Enforce Required Attachment Spec for This Scene ─────────────────
         // Scene 1 (FIRST SCENE):  [1] Master Storyboard Image + [2] Avatar
-        // Scene 2+ (NEXT SCENE):  [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Avatar
+        // Scene 2+ (NEXT SCENE):  [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Last Generated Video + [4] Avatar
         const effectiveLastFrameUrl = sceneNumber > 1
             ? (previousSceneLastFrameUrl || lastExtractedFrameUrl || lastExtractedFramePath || (effectiveMediaUrl && effectiveMediaUrl !== effectiveStoryboardUrl ? effectiveMediaUrl : null))
+            : null;
+        const effectiveLastVideoUrl = sceneNumber > 1
+            ? (previousSceneVideoUrl || lastGeneratedVideoPath || lastGeneratedVideoUrl || null)
             : null;
 
         if (type === 'avatar_video') {
@@ -525,10 +534,10 @@ export class GoogleFxFlowTool extends BaseTool {
                 throw new Error('[GoogleFX] ❌ Scene 1 requires a Master Storyboard image (storyboardUrl/mediaUrl) + Avatar to be added to prompt.');
             }
             if (sceneNumber > 1 && !effectiveLastFrameUrl) {
-                throw new Error(`[GoogleFX] ❌ Scene ${sceneNumber} requires Previous Scene Reference Image (previousSceneLastFrameUrl) + Master Storyboard Image + Avatar to be added to prompt.`);
+                throw new Error(`[GoogleFX] ❌ Scene ${sceneNumber} requires Previous Scene Reference Image (previousSceneLastFrameUrl) + Master Storyboard Image + Last Generated Video + Avatar to be added to prompt.`);
             }
             if (sceneNumber > 1 && !lastUploadedStoryboardFilename && !effectiveStoryboardUrl) {
-                throw new Error(`[GoogleFX] ❌ Scene ${sceneNumber} requires Master Storyboard Image (already uploaded or storyboardUrl) + Previous Scene Reference Image + Avatar to be added to prompt.`);
+                throw new Error(`[GoogleFX] ❌ Scene ${sceneNumber} requires Master Storyboard Image (already uploaded or storyboardUrl) + Previous Scene Reference Image + Last Generated Video + Avatar to be added to prompt.`);
             }
         }
 
@@ -540,10 +549,13 @@ export class GoogleFxFlowTool extends BaseTool {
             storyboardFilename: lastUploadedStoryboardFilename || null,
             lastFrameUrl: effectiveLastFrameUrl,
             lastFrameFilename: null,
+            lastVideoUrl: effectiveLastVideoUrl,
+            lastVideoTitle: null,
             lastFrameUploadedInScene: false,
             storyboardUploadedInProject: false,
             requireStoryboard: Boolean(effectiveStoryboardUrl || lastUploadedStoryboardFilename),
             requireLastFrame: sceneNumber > 1 && Boolean(effectiveLastFrameUrl),
+            requireLastVideo: sceneNumber > 1 && actualGenType === 'video',
             requireAvatar: Boolean(effectiveAvatarName),
             uploadedMediaUrls: [],
             itemId,
@@ -551,11 +563,12 @@ export class GoogleFxFlowTool extends BaseTool {
         this._currentSceneAttachmentSpec = attachmentSpec;
         this._lastMediaUrl = sceneNumber > 1 ? (effectiveLastFrameUrl || effectiveStoryboardUrl) : effectiveStoryboardUrl;
 
-        console.log(`📋  [REQUIRED ATTACHMENTS | Scene ${sceneNumber}/${totalScenes}] ${sceneNumber === 1 ? 'FIRST SCENE -> Storyboard Image + Avatar (2 chips)' : 'NEXT SCENE -> Previous Scene Reference Image + Master Storyboard Image + Avatar (3 chips)'}`);
+        console.log(`📋  [REQUIRED ATTACHMENTS | Scene ${sceneNumber}/${totalScenes}] ${sceneNumber === 1 ? 'FIRST SCENE -> Storyboard Image + Avatar (2 chips)' : 'NEXT SCENE -> Previous Scene Reference Image + Master Storyboard Image + Last Generated Video + Avatar (4 chips)'}`);
         console.log(`    • Storyboard URL : ${attachmentSpec.storyboardUrl || '(using already-uploaded project asset)'}`);
         if (sceneNumber > 1) {
             console.log(`    • Prev Frame URL : ${attachmentSpec.lastFrameUrl || 'NONE'}`);
             console.log(`    • Tracked SB File: ${attachmentSpec.storyboardFilename || '(will locate oldest image in Flow Images tab)'}`);
+            console.log(`    • Prev Video Ref : Flow "Videos" tab (latest generated video)${attachmentSpec.lastVideoUrl ? ` [fallback: ${attachmentSpec.lastVideoUrl}]` : ''}`);
         }
         console.log(`    • Avatar Name    : ${attachmentSpec.avatarName} (REQUIRED)`);
 
@@ -600,7 +613,8 @@ export class GoogleFxFlowTool extends BaseTool {
                     // In same open project, Scene 1's storyboard is already in the Flow project media library
                     attachmentSpec.storyboardUploadedInProject = Boolean(sceneNumber > 1 || lastUploadedStoryboardFilename);
 
-                    // Ensure session drawer is open
+                    // Always ensure Agent mode stays enabled & Agent session drawer is open
+                    await this._enableAgentMode(page);
                     await this._clickExpandButton(page);
                     await page.waitForTimeout(600);
 
@@ -612,12 +626,14 @@ export class GoogleFxFlowTool extends BaseTool {
                                 console.log(`\n[REUSE ATTACH RETRY ${attachAttempt - 1}/${MAX_REUSE_ATTACH_RETRIES}] 🔄 Re-verifying required prompt bar attachments...`);
                                 try { await page.keyboard.press('Escape'); } catch {}
                                 await page.waitForTimeout(1500);
+                                await this._enableAgentMode(page);
                                 await this._clickExpandButton(page);
                                 await page.waitForTimeout(600);
                             }
 
                             await this._ensureRequiredPromptAttachments(page, attachmentSpec, {
                                 clearImagesFirst: sceneNumber > 1 && attachAttempt === 1,
+                                clearVideosFirst: sceneNumber > 1 && attachAttempt === 1,
                                 stageLabel: `SAME-SESSION-ATTEMPT-${attachAttempt}`,
                             });
 
@@ -677,6 +693,8 @@ export class GoogleFxFlowTool extends BaseTool {
                     const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
                     const preservedStoryboardUrl = lastUploadedStoryboardUrl || effectiveStoryboardUrl;
                     const preservedStoryboardFilename = lastUploadedStoryboardFilename;
+                    const preservedLastVideoPath = lastGeneratedVideoPath;
+                    const preservedLastVideoUrl = lastGeneratedVideoUrl;
                     console.warn(`\n⚠️ [GoogleFX] Shared project page/browser closed during reuse (${reuseErr.message}) — rebuilding browser & RE-OPENING SAME project (${preservedProjectUrl || 'new'})...`);
                     await closeSharedContext();
                     activeProjectUrl = preservedProjectUrl;
@@ -684,6 +702,8 @@ export class GoogleFxFlowTool extends BaseTool {
                     activeProjectSessionId = effectiveSessionId;
                     lastUploadedStoryboardUrl = preservedStoryboardUrl;
                     lastUploadedStoryboardFilename = preservedStoryboardFilename;
+                    lastGeneratedVideoPath = preservedLastVideoPath;
+                    lastGeneratedVideoUrl = preservedLastVideoUrl;
                     sharedProjectPage = null;
                     page = null;
                     result = null;
@@ -877,7 +897,8 @@ export class GoogleFxFlowTool extends BaseTool {
                             }
 
                             await this._ensureRequiredPromptAttachments(page, attachmentSpec, {
-                                clearImagesFirst: uploadAttempt > 1,
+                                clearImagesFirst: uploadAttempt > 1 || (reopenedExistingProject && sceneNumber > 1 && uploadAttempt === 1),
+                                clearVideosFirst: uploadAttempt > 1 || (reopenedExistingProject && sceneNumber > 1 && uploadAttempt === 1),
                                 stageLabel: `NEW-PROJECT-ATTEMPT-${uploadAttempt}`,
                             });
                             this._mediaUploadedInCurrentProject = true;
@@ -986,6 +1007,8 @@ export class GoogleFxFlowTool extends BaseTool {
                         const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
                         const preservedStoryboardUrl = lastUploadedStoryboardUrl || effectiveStoryboardUrl;
                         const preservedStoryboardFilename = lastUploadedStoryboardFilename;
+                        const preservedLastVideoPath = lastGeneratedVideoPath;
+                        const preservedLastVideoUrl = lastGeneratedVideoUrl;
                         console.warn(`      🔄 Browser/page closed on attempt ${projectAttempt}/${MAX_PROJECT_ATTEMPTS} — tearing down dead context & recovering into SAME project (${preservedProjectUrl || 'new'})...`);
                         await closeSharedContext();
                         activeProjectUrl = preservedProjectUrl;
@@ -993,6 +1016,8 @@ export class GoogleFxFlowTool extends BaseTool {
                         activeProjectSessionId = effectiveSessionId;
                         lastUploadedStoryboardUrl = preservedStoryboardUrl;
                         lastUploadedStoryboardFilename = preservedStoryboardFilename;
+                        lastGeneratedVideoPath = preservedLastVideoPath;
+                        lastGeneratedVideoUrl = preservedLastVideoUrl;
                         sharedProjectPage = null;
                         page = null;
                         await new Promise((r) => setTimeout(r, 2000));
@@ -1333,6 +1358,22 @@ export class GoogleFxFlowTool extends BaseTool {
     async _enableAgentMode(page) {
         console.log(`      🤖 Enabling Agent mode pill (hardcoded)...`);
 
+        // Fast-path check for the live Angular Flow UI: if <flow-agent-panel> / <flow-creative-agent-prompt-box>
+        // is already visible, Agent mode is confirmed ON — do NOT risk clicking any toggle button.
+        const alreadyInAgentPanel = await page.evaluate(() => {
+            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+            const agentPanel = document.querySelector('flow-agent-panel, flow-creative-agent-prompt-box');
+            if (!agentPanel || !isVisible(agentPanel)) return false;
+            const composer = agentPanel.querySelector('[role="textbox"], [contenteditable="true"], textarea') ||
+                document.querySelector('flow-creative-agent-prompt-box [role="textbox"], flow-base-prompt-box [role="textbox"]');
+            return Boolean(composer && isVisible(composer));
+        });
+
+        if (alreadyInAgentPanel) {
+            console.log(`      ✅ Agent mode confirmed ON (<flow-agent-panel> active)`);
+            return;
+        }
+
         // Try to find and click the "Agent" toggle pill button
         const agentBtnClicked = await page.evaluate(() => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
@@ -1380,6 +1421,8 @@ export class GoogleFxFlowTool extends BaseTool {
             if (!agentBtn) {
                 // If no Agent button found, check if session panel / agent UI elements are present
                 // In the new Flow UI, the session panel IS the agent panel — no toggle needed
+                const hasAgentPanel = Boolean(Array.from(document.querySelectorAll('flow-agent-panel, flow-creative-agent-prompt-box')).find(isVisible));
+                if (hasAgentPanel) return true;
                 const hasSessionPanel = Array.from(document.querySelectorAll('[role="textbox"], [contenteditable="true"], textarea'))
                     .some(el => el.offsetWidth > 0 && el.getBoundingClientRect().left > window.innerWidth * 0.5);
                 return hasSessionPanel;
@@ -1437,6 +1480,9 @@ export class GoogleFxFlowTool extends BaseTool {
         // The surest sign is a right-side textbox (x > 60%) OR session panel header on right
         const alreadyExpanded = await page.evaluate(() => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+            // Check 0: Angular Flow Agent panel / prompt box is visible with a textbox
+            const agentComposer = document.querySelector('flow-creative-agent-prompt-box [role="textbox"], flow-agent-panel [role="textbox"], flow-agent-panel [contenteditable="true"]');
+            if (agentComposer && isVisible(agentComposer)) return true;
             // Check 1: Right-side prompt input (textbox at x > 60% of viewport = panel open)
             const hasRightInput = Array.from(document.querySelectorAll('[role="textbox"], [contenteditable="true"], textarea'))
                 .some(el => {
@@ -1974,33 +2020,61 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     /**
-     * Switches tab in the ingredients popover (e.g. 'Images', 'Avatars', 'Uploads') using a trusted mouse click.
+     * Switches tab in the ingredients popover (e.g. 'Images', 'Videos', 'Avatars', 'Uploads') using a trusted mouse click.
+     * Verifies aria-selected="true" because Flow remembers the previously selected tab across openings.
      */
     async _switchMediaTab(page, tabName) {
         console.log(`      📂 Switching to "${tabName}" tab in ingredients popover...`);
-        const tabCoords = await page.evaluate((targetTab) => {
+        const tabInfo = await page.evaluate((targetTab) => {
             const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
             const popover = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]') || document;
             const tabs = Array.from(popover.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
             const match = tabs.find(t => (t.innerText || '').toLowerCase().includes(targetTab.toLowerCase()));
             if (!match) return null;
+            const alreadySelected = match.getAttribute('aria-selected') === 'true';
             match.scrollIntoView({ block: 'center' });
             const r = match.getBoundingClientRect();
-            return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+            return {
+                alreadySelected,
+                cx: Math.round(r.left + r.width / 2),
+                cy: Math.round(r.top + r.height / 2),
+            };
         }, tabName);
 
-        if (!tabCoords) return false;
+        if (!tabInfo) return false;
+        if (tabInfo.alreadySelected) {
+            await page.waitForTimeout(300);
+            return true;
+        }
+
         try {
-            await page.mouse.click(tabCoords.cx, tabCoords.cy);
+            await page.mouse.click(tabInfo.cx, tabInfo.cy);
         } catch {
             await page.evaluate((targetTab) => {
                 const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
-                const tabs = Array.from(document.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
+                const popover = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]') || document;
+                const tabs = Array.from(popover.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
                 const match = tabs.find(t => (t.innerText || '').toLowerCase().includes(targetTab.toLowerCase()));
                 if (match) match.click();
             }, tabName);
         }
-        await page.waitForTimeout(800);
+        await page.waitForTimeout(700);
+
+        // Verify the tab is actually selected; fall back to direct DOM click if needed
+        const confirmedSelected = await page.evaluate((targetTab) => {
+            const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+            const popover = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]') || document;
+            const tabs = Array.from(popover.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
+            const match = tabs.find(t => (t.innerText || '').toLowerCase().includes(targetTab.toLowerCase()));
+            if (!match) return false;
+            if (match.getAttribute('aria-selected') === 'true') return true;
+            match.click();
+            return match.getAttribute('aria-selected') === 'true';
+        }, tabName);
+
+        if (!confirmedSelected) {
+            await page.waitForTimeout(500);
+        }
         return true;
     }
 
@@ -2024,6 +2098,7 @@ export class GoogleFxFlowTool extends BaseTool {
                         return txt === 'add to prompt' || txt.includes('add to prompt');
                     });
                 if (!btn) return null;
+                if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return null;
                 btn.scrollIntoView({ block: 'center' });
                 const r = btn.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) return null;
@@ -2063,13 +2138,19 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     /**
-     * Removes any existing image chips (<flow-image-ingredient-chip>) strictly inside the
-     * active bottom prompt composer (<flow-base-prompt-box>) while preserving avatar chips
-     * and NEVER touching chips rendered inside previous submitted chat bubbles.
+     * Removes any existing image chips (<flow-image-ingredient-chip>) and optionally
+     * video chips (<flow-video-ingredient-chip>) strictly inside the active bottom prompt composer
+     * (<flow-base-prompt-box>) while preserving avatar chips and NEVER touching chips inside chat history.
      */
-    async _clearStaleImageChips(page) {
-        for (let pass = 0; pass < 6; pass++) {
-            const chipCoords = await page.evaluate(() => {
+    async _clearStaleImageChips(page, { includeImages = true, includeVideos = false } = {}) {
+        const selectors = [];
+        if (includeImages) selectors.push('flow-image-ingredient-chip button.chip-container', 'flow-image-ingredient-chip button');
+        if (includeVideos) selectors.push('flow-video-ingredient-chip button.chip-container', 'flow-video-ingredient-chip button');
+        if (selectors.length === 0) return;
+        const selectorStr = selectors.join(', ');
+
+        for (let pass = 0; pass < 8; pass++) {
+            const chipCoords = await page.evaluate((sel) => {
                 const isInChat = el => Boolean(el && el.closest('flow-chat-bubble, flow-chat-ingredient-row, .messages-list, .user-bubble'));
                 const isVisibleInComposer = el => {
                     if (!el || el.offsetWidth <= 0 || el.offsetHeight <= 0 || isInChat(el)) return false;
@@ -2081,13 +2162,14 @@ export class GoogleFxFlowTool extends BaseTool {
                     document.querySelector('flow-creative-agent-prompt-box') ||
                     document.querySelector('div.agent-panel-prompt-box');
                 if (!composerRoot) return null;
-                const imgChipBtn = Array.from(composerRoot.querySelectorAll('flow-image-ingredient-chip button.chip-container, flow-image-ingredient-chip button')).find(isVisibleInComposer);
-                if (!imgChipBtn) return null;
-                const r = imgChipBtn.getBoundingClientRect();
-                return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
-            });
+                const chipBtn = Array.from(composerRoot.querySelectorAll(sel)).find(isVisibleInComposer);
+                if (!chipBtn) return null;
+                const isVideo = Boolean(chipBtn.closest('flow-video-ingredient-chip'));
+                const r = chipBtn.getBoundingClientRect();
+                return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2), kind: isVideo ? 'video' : 'image' };
+            }, selectorStr);
             if (!chipCoords) break;
-            console.log(`      🧹 Removing stale image chip from active prompt bar at [${chipCoords.cx}, ${chipCoords.cy}]...`);
+            console.log(`      🧹 Removing stale ${chipCoords.kind} chip from active prompt bar at [${chipCoords.cx}, ${chipCoords.cy}]...`);
             await page.mouse.move(chipCoords.cx, chipCoords.cy);
             await page.waitForTimeout(200);
             await page.mouse.click(chipCoords.cx, chipCoords.cy);
@@ -2458,8 +2540,10 @@ export class GoogleFxFlowTool extends BaseTool {
                     uploadDoneInBackground = true;
                 }
 
-                // ── PHASE 2: Select uploaded asset in Images/Uploads tab & click "Add to prompt" ──
-                console.log(`      📂 Phase 2: Selecting uploaded asset (${targetFilename}) and adding to prompt bar...`);
+                // ── PHASE 2: Select uploaded asset in Images/Videos/Uploads tab & click "Add to prompt" ──
+                const isVideoUpload = mediaType === 'video';
+                const primaryUploadTab = isVideoUpload ? 'Videos' : 'Images';
+                console.log(`      📂 Phase 2: Selecting uploaded ${mediaType} (${targetFilename}) in "${primaryUploadTab}" tab and adding to prompt bar...`);
                 const beforeBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
                 let phase2Success = false;
                 for (let attempt = 1; attempt <= 5 && !phase2Success; attempt++) {
@@ -2467,8 +2551,8 @@ export class GoogleFxFlowTool extends BaseTool {
                     await this._openMediaPanel(page);
                     await page.waitForTimeout(500);
 
-                    // 2. Switch to Images tab (try Uploads tab on attempt 3 & 5 as fallback if not shown in Images)
-                    const tabToCheck = (attempt === 3 || attempt === 5) ? 'Uploads' : 'Images';
+                    // 2. Switch to Images/Videos tab (try Uploads tab on attempt 3 & 5 as fallback if not shown)
+                    const tabToCheck = (attempt === 3 || attempt === 5) ? 'Uploads' : primaryUploadTab;
                     await this._switchMediaTab(page, tabToCheck);
                     await page.waitForTimeout(600);
 
@@ -2534,15 +2618,16 @@ export class GoogleFxFlowTool extends BaseTool {
                         await page.waitForTimeout(600);
                     }
 
-                    // 5. Verify a <flow-image-ingredient-chip> was actually added in prompt bar
+                    // 5. Verify a <flow-image-ingredient-chip> or <flow-video-ingredient-chip> was actually added in prompt bar
                     const afterBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
-                    const imageAdded =
-                        afterBar.imageCount > beforeBar.imageCount ||
-                        (beforeBar.imageCount === 0 && afterBar.hasImage) ||
-                        (addClicked && afterBar.totalCount > beforeBar.totalCount);
+                    const mediaAdded = isVideoUpload
+                        ? (afterBar.videoCount > beforeBar.videoCount || (beforeBar.videoCount === 0 && afterBar.hasVideo))
+                        : (afterBar.imageCount > beforeBar.imageCount ||
+                            (beforeBar.imageCount === 0 && afterBar.hasImage) ||
+                            (addClicked && afterBar.totalCount > beforeBar.totalCount));
 
-                    if (imageAdded) {
-                        console.log(`      ✅ Uploaded reference image chip confirmed attached in prompt bar (images: ${beforeBar.imageCount} -> ${afterBar.imageCount}, total: ${afterBar.totalCount})!`);
+                    if (mediaAdded) {
+                        console.log(`      ✅ Uploaded reference ${mediaType} chip confirmed attached in prompt bar (images: ${beforeBar.imageCount} -> ${afterBar.imageCount}, videos: ${beforeBar.videoCount} -> ${afterBar.videoCount}, total: ${afterBar.totalCount})!`);
                         this._lastUploadedFilename = targetFilename;
                         phase2Success = true;
                         break;
@@ -2750,11 +2835,167 @@ export class GoogleFxFlowTool extends BaseTool {
     }
 
     /**
+     * Attaches the LATEST GENERATED VIDEO (from the previous scene) to the active Agent prompt bar
+     * using the EXACT SAME component as image upload/storyboard/avatar:
+     *   flow-creative-agent-prompt-box -> "+" (Add ingredients) -> <flow-add-menu-popover-content>
+     *   -> "Videos" tab (sorted by Recent, newest first = index 0) -> "Add to prompt" (button.detail-add-to-prompt-btn).
+     * Verifies a <flow-video-ingredient-chip> appears inside the active prompt composer.
+     * Falls back to uploading `fallbackVideoUrl` via the same popover ONLY if the project's Videos tab is empty.
+     */
+    async _attachLastGeneratedVideoFromMediaPanel(page, { fallbackVideoUrl = null, itemId = null, label = 'Last Generated Video' } = {}) {
+        const beforeBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
+        if (beforeBar.videoCount >= 1) {
+            console.log(`      ✅ ${label} ALREADY attached in active prompt bar (videos=${beforeBar.videoCount}).`);
+            const existingVideoUrls = (beforeBar.chips || []).filter(c => c.kind === 'video' && c.src).map(c => c.src);
+            return { attached: true, title: null, capturedUrls: existingVideoUrls };
+        }
+
+        let attached = false;
+        let attachedTitle = null;
+        let capturedUrls = [];
+        let sawEmptyVideosTab = false;
+
+        for (let attempt = 1; attempt <= 5 && !attached; attempt++) {
+            await this._openMediaPanel(page);
+            await page.waitForTimeout(500);
+
+            const switched = await this._switchMediaTab(page, 'Videos');
+            if (!switched) {
+                console.warn(`      ⚠️ Could not find "Videos" tab in ingredients popover (attempt ${attempt}/5)`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                await page.waitForTimeout(600);
+                continue;
+            }
+            await page.waitForTimeout(700);
+
+            // Wait up to 3s for video items in flow-add-menu-asset-list to render after switching to Videos tab
+            let itemTarget = null;
+            const listDeadline = Date.now() + 3000;
+            while (Date.now() < listDeadline) {
+                itemTarget = await page.evaluate(() => {
+                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                    const popover = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+                    if (!popover || !isVisible(popover)) return { popoverOpen: false };
+
+                    // Confirm Videos tab is actually selected (Flow remembers last tab across openings!)
+                    const tabs = Array.from(popover.querySelectorAll('mat-list-item[role="tab"], [role="tab"], mat-list-item')).filter(isVisible);
+                    const videosTab = tabs.find(t => (t.innerText || '').toLowerCase().includes('videos'));
+                    const videosTabSelected = videosTab ? videosTab.getAttribute('aria-selected') === 'true' : false;
+
+                    const sortEl = popover.querySelector('mat-select[aria-label="Sort assets"], mat-select.sort-selector-dropdown');
+                    const sortLabel = (sortEl?.innerText || sortEl?.textContent || '').trim();
+
+                    const listRoot = popover.querySelector('flow-add-menu-asset-list') || popover;
+                    const items = Array.from(listRoot.querySelectorAll('button.asset-item[role="option"], button.asset-item, [role="option"]')).filter(isVisible);
+                    const nonUploading = items.filter(b => !(b.innerText || '').toLowerCase().includes('uploading'));
+                    if (nonUploading.length === 0) {
+                        return { popoverOpen: true, videosTabSelected, sortLabel, totalItems: 0 };
+                    }
+
+                    // Under "Recent" sort (default), index 0 is ALWAYS the latest generated video
+                    const match = nonUploading[0];
+                    const isActive = (match.className || '').includes('asset-item-active');
+                    const titleEl = match.querySelector('.asset-title');
+                    const title = (titleEl?.innerText || match.innerText || '').trim().replace(/\n/g, ' ');
+                    match.scrollIntoView({ block: 'center' });
+                    const r = match.getBoundingClientRect();
+
+                    const hasVideoTrimmer = Boolean(popover.querySelector('flow-add-menu-detail-pane flow-video-trimmer, flow-video-trimmer'));
+                    return {
+                        popoverOpen: true,
+                        videosTabSelected,
+                        sortLabel,
+                        totalItems: nonUploading.length,
+                        label: title,
+                        isActive,
+                        hasVideoTrimmer,
+                        cx: Math.round(r.left + r.width / 2),
+                        cy: Math.round(r.top + r.height / 2),
+                    };
+                });
+
+                if (itemTarget && itemTarget.videosTabSelected && itemTarget.totalItems > 0) break;
+                await page.waitForTimeout(300);
+            }
+
+            if (!itemTarget || !itemTarget.popoverOpen || !itemTarget.videosTabSelected || itemTarget.totalItems === 0) {
+                sawEmptyVideosTab = Boolean(itemTarget && itemTarget.videosTabSelected && itemTarget.totalItems === 0);
+                console.warn(`      ⚠️ Could not locate ${label} in "Videos" tab (attempt ${attempt}/5, tabSelected=${itemTarget?.videosTabSelected}, items=${itemTarget?.totalItems ?? 0}, sort="${itemTarget?.sortLabel || 'unknown'}")`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                await page.waitForTimeout(600);
+                // If Videos tab is genuinely empty on a brand-new fallback project, don't burn all 5 attempts if fallback exists
+                if (sawEmptyVideosTab && fallbackVideoUrl && attempt >= 2) break;
+                continue;
+            }
+
+            let addClicked = false;
+            if (itemTarget.isActive) {
+                console.log(`      🎬 Latest video "${itemTarget.label}" already active in "Videos" tab (${itemTarget.totalItems} videos, sort="${itemTarget.sortLabel || 'Recent'}") — clicking "Add to prompt"...`);
+                // Wait briefly for <flow-video-trimmer> & enabled "Add to prompt" button inside <flow-add-menu-detail-pane>
+                addClicked = await this._clickDetailAddToPromptButton(page, 5000);
+            }
+
+            if (!addClicked) {
+                console.log(`      🎬 Selecting latest video "${itemTarget.label}" in "Videos" tab (${itemTarget.totalItems} videos, sort="${itemTarget.sortLabel || 'Recent'}") at [${itemTarget.cx}, ${itemTarget.cy}]...`);
+                await page.mouse.click(itemTarget.cx, itemTarget.cy);
+                await page.waitForTimeout(700);
+
+                const popoverStillOpen = await page.evaluate(() => {
+                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                    const pop = document.querySelector('flow-add-menu-popover-content, [class*="add-menu-popover"]');
+                    return !!pop && isVisible(pop);
+                });
+
+                if (popoverStillOpen) {
+                    addClicked = await this._clickDetailAddToPromptButton(page, 5000);
+                } else {
+                    console.log(`      ✅ Clicking active video closed popover directly — verifying prompt bar video chip...`);
+                    addClicked = true;
+                }
+            }
+
+            if (addClicked) {
+                await page.waitForTimeout(900);
+            } else {
+                console.warn(`      ⚠️ "Add to prompt" not clicked for ${label} (attempt ${attempt}/5)`);
+                try { await page.keyboard.press('Escape'); } catch {}
+                await page.waitForTimeout(600);
+            }
+
+            const afterBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
+            if (afterBar.videoCount > beforeBar.videoCount) {
+                capturedUrls = (afterBar.chips || []).filter(c => c.kind === 'video' && c.src).map(c => c.src);
+                attachedTitle = itemTarget.label || null;
+                console.log(`      ✅ Attached ${label} "${attachedTitle || 'latest video'}" to active prompt bar (videos: ${beforeBar.videoCount} -> ${afterBar.videoCount}, images: ${afterBar.imageCount}, avatar: ${afterBar.avatarCount}, total: ${afterBar.totalCount})!`);
+                attached = true;
+                break;
+            }
+        }
+
+        if (!attached) {
+            if (sawEmptyVideosTab && fallbackVideoUrl) {
+                console.warn(`      ⚠️ No generated video found inside this project's "Videos" tab (brand-new project fallback) — uploading previous scene video via "+" media picker: ${fallbackVideoUrl}...`);
+                const uploadedUrls = await this._uploadMediaFromUrl(page, fallbackVideoUrl, itemId, 'prev_scene_video');
+                const afterFallbackBar = await this._checkPromptBarAttachments(page, this._lastAvatarName || 'me');
+                const chipUrls = (afterFallbackBar.chips || []).filter(c => c.kind === 'video' && c.src).map(c => c.src);
+                return {
+                    attached: afterFallbackBar.videoCount > beforeBar.videoCount,
+                    title: this._lastUploadedFilename || 'prev_scene_video',
+                    capturedUrls: Array.from(new Set([...(uploadedUrls || []), ...chipUrls])),
+                };
+            }
+            throw new Error(`[GoogleFX] ❌ Failed to attach ${label} from Flow "Videos" tab after 5 attempts.`);
+        }
+
+        return { attached: true, title: attachedTitle, capturedUrls };
+    }
+
+    /**
      * Checks what attachments are currently in the ACTIVE bottom prompt composer
      * (<flow-base-prompt-box> / <flow-creative-agent-prompt-box>) ONLY.
      * Explicitly ignores any chips rendered inside previous submitted chat messages
      * (<flow-chat-bubble> / <flow-chat-ingredient-row> / .messages-list).
-     * Returns detailed chip inventory + unique image count for strict pre-submit verification.
+     * Returns detailed chip inventory (images, videos, avatar) + unique image count for strict pre-submit verification.
      */
     async _checkPromptBarAttachments(page, avatarName = 'me') {
         const targetAvatar = String(avatarName || 'me').trim().toLowerCase();
@@ -2806,23 +3047,28 @@ export class GoogleFxFlowTool extends BaseTool {
                 const composerTag = composerRoot.tagName.toLowerCase();
                 const likenessEls = Array.from(composerRoot.querySelectorAll('flow-likeness-ingredient-chip')).filter(isVisibleInComposer);
                 const imageEls = Array.from(composerRoot.querySelectorAll('flow-image-ingredient-chip')).filter(isVisibleInComposer);
+                const videoEls = Array.from(composerRoot.querySelectorAll('flow-video-ingredient-chip')).filter(isVisibleInComposer);
 
-                if (likenessEls.length > 0 || imageEls.length > 0) {
+                if (likenessEls.length > 0 || imageEls.length > 0 || videoEls.length > 0) {
                     const avatarChips = likenessEls.map(el => describeChip(el, 'avatar'));
                     const imageChips = imageEls.map(el => describeChip(el, 'image'));
+                    const videoChips = videoEls.map(el => describeChip(el, 'video'));
                     const avatarCount = avatarChips.length;
                     const imageCount = imageChips.length;
+                    const videoCount = videoChips.length;
                     const uniqueImageSrcCount = computeUniqueImageCount(imageChips);
                     return {
                         composerFound: true,
                         composerTag,
-                        totalCount: avatarCount + imageCount,
+                        totalCount: avatarCount + imageCount + videoCount,
                         avatarCount,
                         imageCount,
+                        videoCount,
                         uniqueImageSrcCount,
                         hasAvatar: avatarCount > 0,
                         hasImage: imageCount > 0,
-                        chips: [...imageChips, ...avatarChips],
+                        hasVideo: videoCount > 0,
+                        chips: [...imageChips, ...videoChips, ...avatarChips],
                     };
                 }
 
@@ -2835,15 +3081,18 @@ export class GoogleFxFlowTool extends BaseTool {
                         totalCount: 0,
                         avatarCount: 0,
                         imageCount: 0,
+                        videoCount: 0,
                         uniqueImageSrcCount: 0,
                         hasAvatar: false,
                         hasImage: false,
+                        hasVideo: false,
                         chips: [],
                     };
                 }
 
                 const avatarChips = [];
                 const imageChips = [];
+                const videoChips = [];
                 for (const chip of scopedChips) {
                     const imgEl = chip.tagName === 'IMG' ? chip : chip.querySelector('img');
                     const badgeEl = chip.querySelector('mat-icon.type-badge, [class*="type-badge"]');
@@ -2861,7 +3110,15 @@ export class GoogleFxFlowTool extends BaseTool {
                         words.includes(avatarLower) ||
                         (avatarLower === 'me' && words.includes('me'));
 
+                    const isVideo =
+                        !isAvatar && (
+                            badgeText === 'videocam' ||
+                            alt.includes('video ingredient') ||
+                            Boolean(chip.closest('flow-video-ingredient-chip'))
+                        );
+
                     if (isAvatar) avatarChips.push(describeChip(chip, 'avatar'));
+                    else if (isVideo) videoChips.push(describeChip(chip, 'video'));
                     else imageChips.push(describeChip(chip, 'image'));
                 }
 
@@ -2871,28 +3128,34 @@ export class GoogleFxFlowTool extends BaseTool {
                     totalCount: scopedChips.length,
                     avatarCount: avatarChips.length,
                     imageCount: imageChips.length,
+                    videoCount: videoChips.length,
                     uniqueImageSrcCount: computeUniqueImageCount(imageChips),
                     hasAvatar: avatarChips.length > 0,
                     hasImage: imageChips.length > 0,
-                    chips: [...imageChips, ...avatarChips],
+                    hasVideo: videoChips.length > 0,
+                    chips: [...imageChips, ...videoChips, ...avatarChips],
                 };
             }
 
             // Fallback if composerRoot tag changed in future UI: still exclude chat bubbles & require viewport visibility
             const likenessEls = Array.from(document.querySelectorAll('flow-ingredient-bar flow-likeness-ingredient-chip')).filter(isVisibleInComposer);
             const imageEls = Array.from(document.querySelectorAll('flow-ingredient-bar flow-image-ingredient-chip')).filter(isVisibleInComposer);
+            const videoEls = Array.from(document.querySelectorAll('flow-ingredient-bar flow-video-ingredient-chip')).filter(isVisibleInComposer);
             const avatarChips = likenessEls.map(el => describeChip(el, 'avatar'));
             const imageChips = imageEls.map(el => describeChip(el, 'image'));
+            const videoChips = videoEls.map(el => describeChip(el, 'video'));
             return {
                 composerFound: false,
                 composerTag: 'fallback',
-                totalCount: avatarChips.length + imageChips.length,
+                totalCount: avatarChips.length + imageChips.length + videoChips.length,
                 avatarCount: avatarChips.length,
                 imageCount: imageChips.length,
+                videoCount: videoChips.length,
                 uniqueImageSrcCount: computeUniqueImageCount(imageChips),
                 hasAvatar: avatarChips.length > 0,
                 hasImage: imageChips.length > 0,
-                chips: [...imageChips, ...avatarChips],
+                hasVideo: videoChips.length > 0,
+                chips: [...imageChips, ...videoChips, ...avatarChips],
             };
         }, targetAvatar);
     }
@@ -2900,27 +3163,39 @@ export class GoogleFxFlowTool extends BaseTool {
     /**
      * Ensures ALL required "Add to prompt" attachments are present in the active Google Flow prompt bar:
      *  - Scene 1 (FIRST SCENE): [1] Master Storyboard Image + [2] Avatar (2 chips total)
-     *  - Scene 2+ (NEXT SCENE): [1] Previous Scene Reference Image (Last Frame) + [2] Master Storyboard Image + [3] Avatar (3 chips total, 2 distinct images)
+     *  - Scene 2+ (NEXT SCENE): [1] Previous Scene Reference Image (Last Frame) + [2] Master Storyboard Image + [3] Last Generated Video + [4] Avatar (4 chips total, 2 distinct images + 1 video + 1 avatar)
      */
-    async _ensureRequiredPromptAttachments(page, spec, { clearImagesFirst = false, stageLabel = 'ATTACH' } = {}) {
+    async _ensureRequiredPromptAttachments(page, spec, { clearImagesFirst = false, clearVideosFirst = false, stageLabel = 'ATTACH' } = {}) {
         if (!spec) return;
 
         const isNextScene = spec.sceneNumber > 1;
         const requiredImageCount = (spec.requireLastFrame ? 1 : 0) + (spec.requireStoryboard ? 1 : 0);
 
+        // Always keep Agent mode active & panel expanded before attaching ingredients
+        await this._enableAgentMode(page);
         await this._clickExpandButton(page);
         await page.waitForTimeout(500);
 
         const barStart = await this._checkPromptBarAttachments(page, spec.avatarName);
         const hasDuplicateImages = barStart.imageCount > 1 && barStart.uniqueImageSrcCount < barStart.imageCount;
-        console.log(`      🔎 [${stageLabel} | Scene ${spec.sceneNumber}/${spec.totalScenes}] Active prompt bar start: images=${barStart.imageCount} (unique=${barStart.uniqueImageSrcCount}), avatar=${barStart.avatarCount}, total=${barStart.totalCount}`);
+        const hasDuplicateVideos = barStart.videoCount > 1;
+        console.log(`      🔎 [${stageLabel} | Scene ${spec.sceneNumber}/${spec.totalScenes}] Active prompt bar start: images=${barStart.imageCount} (unique=${barStart.uniqueImageSrcCount}), videos=${barStart.videoCount}, avatar=${barStart.avatarCount}, total=${barStart.totalCount}`);
 
-        // Clear stale/partial/duplicate image chips strictly inside flow-base-prompt-box before re-attaching
-        if (clearImagesFirst || hasDuplicateImages || (isNextScene && barStart.imageCount > 0 && barStart.imageCount < requiredImageCount)) {
+        const shouldClearImages = clearImagesFirst || hasDuplicateImages || (isNextScene && barStart.imageCount > 0 && barStart.imageCount < requiredImageCount);
+        const shouldClearVideos = clearVideosFirst || hasDuplicateVideos;
+
+        // Clear stale/partial/duplicate image/video chips strictly inside flow-base-prompt-box before re-attaching
+        if (shouldClearImages || shouldClearVideos) {
             if (hasDuplicateImages) {
                 console.warn(`      ⚠️ [${stageLabel} | Scene ${spec.sceneNumber}] Duplicate image chip detected (${barStart.imageCount} chips, only ${barStart.uniqueImageSrcCount} unique) — clearing active prompt bar image chips...`);
             }
-            await this._clearStaleImageChips(page);
+            if (hasDuplicateVideos) {
+                console.warn(`      ⚠️ [${stageLabel} | Scene ${spec.sceneNumber}] Duplicate video chip detected (${barStart.videoCount} chips) — clearing active prompt bar video chips...`);
+            }
+            await this._clearStaleImageChips(page, {
+                includeImages: shouldClearImages,
+                includeVideos: shouldClearVideos,
+            });
         }
 
         const barNow = await this._checkPromptBarAttachments(page, spec.avatarName);
@@ -2963,14 +3238,14 @@ export class GoogleFxFlowTool extends BaseTool {
                 }
             }
         } else {
-            // ── SCENE 2+: [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Avatar ──
+            // ── SCENE 2+: [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Last Generated Video + [4] Avatar ──
             const needAttachImages = barNow.imageCount < requiredImageCount || barNow.uniqueImageSrcCount < requiredImageCount;
 
             if (needAttachImages) {
-                // Step 1/3: Previous Scene Reference Image (Last Frame)
+                // Step 1/4: Previous Scene Reference Image (Last Frame)
                 if (spec.requireLastFrame) {
                     if (!spec.lastFrameUploadedInScene) {
-                        console.log(`\n🖼️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 1/3] Uploading & adding Previous Scene Reference Image (Last Frame) to prompt bar: ${spec.lastFrameUrl}...`);
+                        console.log(`\n🖼️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 1/4] Uploading & adding Previous Scene Reference Image (Last Frame) to prompt bar: ${spec.lastFrameUrl}...`);
                         const urls = await this._uploadMediaFromUrl(page, spec.lastFrameUrl, spec.itemId, 'lastframe_ref');
                         if (Array.isArray(spec.uploadedMediaUrls)) {
                             spec.uploadedMediaUrls = Array.from(new Set([...spec.uploadedMediaUrls, ...urls]));
@@ -2979,7 +3254,7 @@ export class GoogleFxFlowTool extends BaseTool {
                         spec.lastFrameFilename = this._lastUploadedFilename || spec.lastFrameFilename;
                         console.log(`      ✅ [${stageLabel} | Scene ${spec.sceneNumber}] Previous Scene Reference Image uploaded & attached (${spec.lastFrameFilename || 'uploaded'}).`);
                     } else {
-                        console.log(`\n🖼️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 1/3] Attaching Previous Scene Reference Image (${spec.lastFrameFilename || 'lastframe_ref'}) from Flow media library...`);
+                        console.log(`\n🖼️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 1/4] Attaching Previous Scene Reference Image (${spec.lastFrameFilename || 'lastframe_ref'}) from Flow media library...`);
                         const ok = await this._attachExistingAssetFromMediaPanel(page, {
                             preferredFilename: spec.lastFrameFilename,
                             excludeFilename: spec.storyboardFilename || lastUploadedStoryboardFilename,
@@ -2989,19 +3264,19 @@ export class GoogleFxFlowTool extends BaseTool {
                             label: 'Previous Scene Reference Image',
                         });
                         if (!ok) {
-                            await this._clearStaleImageChips(page);
+                            await this._clearStaleImageChips(page, { includeImages: true, includeVideos: false });
                             await this._uploadMediaFromUrl(page, spec.lastFrameUrl, spec.itemId, 'lastframe_ref');
                             spec.lastFrameFilename = this._lastUploadedFilename || spec.lastFrameFilename;
                         }
                     }
                 }
 
-                // Step 2/3: Master Storyboard Image (already uploaded in Scene 1, or upload if fresh-project fallback)
+                // Step 2/4: Master Storyboard Image (already uploaded in Scene 1, or upload if fresh-project fallback)
                 if (spec.requireStoryboard) {
                     const barBeforeSb = await this._checkPromptBarAttachments(page, spec.avatarName);
                     if (barBeforeSb.imageCount < requiredImageCount || barBeforeSb.uniqueImageSrcCount < requiredImageCount) {
                         if (spec.storyboardUploadedInProject || lastUploadedStoryboardFilename) {
-                            console.log(`\n🗺️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 2/3] Adding ALREADY-UPLOADED Master Storyboard image (${spec.storyboardFilename || lastUploadedStoryboardFilename || 'oldest uploaded image'}) to prompt bar...`);
+                            console.log(`\n🗺️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 2/4] Adding ALREADY-UPLOADED Master Storyboard image (${spec.storyboardFilename || lastUploadedStoryboardFilename || 'oldest uploaded image'}) to prompt bar...`);
                             const ok = await this._attachExistingAssetFromMediaPanel(page, {
                                 preferredFilename: spec.storyboardFilename || lastUploadedStoryboardFilename,
                                 excludeFilename: spec.lastFrameFilename,
@@ -3021,7 +3296,7 @@ export class GoogleFxFlowTool extends BaseTool {
                             spec.storyboardUploadedInProject = true;
                             console.log(`      ✅ [${stageLabel} | Scene ${spec.sceneNumber}] Master Storyboard image attached to prompt bar!`);
                         } else if (spec.storyboardUrl) {
-                            console.log(`\n🗺️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 2/3] Uploading & adding Master Storyboard image (fresh project fallback): ${spec.storyboardUrl}...`);
+                            console.log(`\n🗺️ [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 2/4] Uploading & adding Master Storyboard image (fresh project fallback): ${spec.storyboardUrl}...`);
                             const urls = await this._uploadMediaFromUrl(page, spec.storyboardUrl, spec.itemId, 'storyboard_ref');
                             if (Array.isArray(spec.uploadedMediaUrls)) {
                                 spec.uploadedMediaUrls = Array.from(new Set([...spec.uploadedMediaUrls, ...urls]));
@@ -3041,6 +3316,27 @@ export class GoogleFxFlowTool extends BaseTool {
             } else {
                 console.log(`      ✅ [${stageLabel} | Scene ${spec.sceneNumber}] Both required images ALREADY attached in active prompt bar (images=${barNow.imageCount}, unique=${barNow.uniqueImageSrcCount}).`);
             }
+
+            // Step 3/4: Last Generated Video (from Flow's "+" ingredients picker -> Videos tab -> "Add to prompt")
+            if (spec.requireLastVideo) {
+                const barBeforeVideo = await this._checkPromptBarAttachments(page, spec.avatarName);
+                if (barBeforeVideo.videoCount >= 1) {
+                    console.log(`      ✅ [${stageLabel} | Scene ${spec.sceneNumber}] Last Generated Video ALREADY attached in active prompt bar (videos=${barBeforeVideo.videoCount}).`);
+                } else {
+                    console.log(`\n🎬 [${stageLabel} | Scene ${spec.sceneNumber}] [STEP 3/4] Adding Last Generated Video from "+" media picker ("Videos" tab) to prompt bar...`);
+                    const vidRes = await this._attachLastGeneratedVideoFromMediaPanel(page, {
+                        fallbackVideoUrl: spec.lastVideoUrl,
+                        itemId: spec.itemId,
+                        label: 'Last Generated Video',
+                    });
+                    if (vidRes?.title) {
+                        spec.lastVideoTitle = vidRes.title;
+                    }
+                    if (Array.isArray(spec.uploadedMediaUrls) && Array.isArray(vidRes?.capturedUrls) && vidRes.capturedUrls.length > 0) {
+                        spec.uploadedMediaUrls = Array.from(new Set([...spec.uploadedMediaUrls, ...vidRes.capturedUrls]));
+                    }
+                }
+            }
         }
 
         // ── FINAL STEP (ALL SCENES): Avatar ("me") MUST be attached in active prompt bar ──
@@ -3050,7 +3346,7 @@ export class GoogleFxFlowTool extends BaseTool {
                 console.log(`      ✅ [${stageLabel} | Scene ${spec.sceneNumber}] Avatar "${spec.avatarName}" ALREADY attached in active prompt bar.`);
             } else {
                 this._lastAvatarName = spec.avatarName;
-                console.log(`\n👤 [${stageLabel} | Scene ${spec.sceneNumber}] [STEP ${isNextScene ? '3/3' : '2/2'}] Adding Avatar "${spec.avatarName}" to active prompt bar (REQUIRED)...`);
+                console.log(`\n👤 [${stageLabel} | Scene ${spec.sceneNumber}] [STEP ${isNextScene ? '4/4' : '2/2'}] Adding Avatar "${spec.avatarName}" to active prompt bar (REQUIRED)...`);
                 await this._clickExpandButton(page);
                 await page.waitForTimeout(500);
                 await this._addAvatarToPrompt(page, spec.avatarName);
@@ -3069,11 +3365,13 @@ export class GoogleFxFlowTool extends BaseTool {
 
         const isNextScene = spec.sceneNumber > 1;
         const requiredImageCount = (spec.requireLastFrame ? 1 : 0) + (spec.requireStoryboard ? 1 : 0);
+        const requiredVideoCount = spec.requireLastVideo ? 1 : 0;
         const requiredAvatarCount = spec.requireAvatar ? 1 : 0;
-        const requiredTotalChips = requiredImageCount + requiredAvatarCount;
+        const requiredTotalChips = requiredImageCount + requiredVideoCount + requiredAvatarCount;
 
         const evaluateStatus = (bar) => {
             const imagesOk = bar.imageCount >= requiredImageCount && bar.uniqueImageSrcCount >= requiredImageCount;
+            const videoOk = !spec.requireLastVideo || bar.videoCount >= requiredVideoCount;
             const avatarOk = !spec.requireAvatar || bar.avatarCount >= requiredAvatarCount;
             const totalOk = bar.totalCount >= requiredTotalChips;
             const missing = [];
@@ -3082,13 +3380,15 @@ export class GoogleFxFlowTool extends BaseTool {
                 if (spec.requireStoryboard && (bar.imageCount < requiredImageCount || bar.uniqueImageSrcCount < requiredImageCount)) {
                     missing.push(bar.imageCount >= requiredImageCount ? 'Distinct Master Storyboard Image (duplicate image detected)' : 'Master Storyboard Image');
                 }
+                if (spec.requireLastVideo && bar.videoCount < requiredVideoCount) missing.push('Last Generated Video');
             } else {
                 if (spec.requireStoryboard && bar.imageCount < 1) missing.push('Master Storyboard Image');
             }
             if (!avatarOk) missing.push(`Avatar ("${spec.avatarName}")`);
             return {
-                passed: imagesOk && avatarOk && totalOk && missing.length === 0,
+                passed: imagesOk && videoOk && avatarOk && totalOk && missing.length === 0,
                 imagesOk,
+                videoOk,
                 avatarOk,
                 totalOk,
                 missing,
@@ -3100,10 +3400,11 @@ export class GoogleFxFlowTool extends BaseTool {
                 ? `NEXT SCENE (Scene ${spec.sceneNumber}/${spec.totalScenes})`
                 : `FIRST SCENE (Scene 1/${spec.totalScenes})`;
             const requiredSummary = isNextScene
-                ? `${requiredTotalChips} total -> [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Avatar ("${spec.avatarName}")`
+                ? `${requiredTotalChips} total -> [1] Previous Scene Reference Image + [2] Master Storyboard Image + [3] Last Generated Video + [4] Avatar ("${spec.avatarName}")`
                 : `${requiredTotalChips} total -> [1] Master Storyboard Image + [2] Avatar ("${spec.avatarName}")`;
 
             const imgChips = (bar.chips || []).filter(c => c.kind === 'image');
+            const vidChips = (bar.chips || []).filter(c => c.kind === 'video');
             const avChips = (bar.chips || []).filter(c => c.kind === 'avatar');
 
             console.log('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
@@ -3114,6 +3415,12 @@ export class GoogleFxFlowTool extends BaseTool {
             imgChips.forEach((c, i) => {
                 console.log(`       - Image #${i + 1}: alt="${c.alt || 'image'}" | aria="${c.ariaLabel || 'n/a'}" | src=${c.srcShort}`);
             });
+            if (isNextScene || bar.videoCount > 0) {
+                console.log(`   • Attached Videos     : ${bar.videoCount} / ${requiredVideoCount}`);
+                vidChips.forEach((c, i) => {
+                    console.log(`       - Video #${i + 1}: alt="${c.alt || 'video'}" | badge="${c.badge || 'videocam'}" | aria="${c.ariaLabel || 'n/a'}" | src=${c.srcShort}`);
+                });
+            }
             console.log(`   • Attached Avatar     : ${bar.avatarCount} / ${requiredAvatarCount} (Avatar: "${spec.avatarName}")`);
             avChips.forEach((c, i) => {
                 console.log(`       - Avatar #${i + 1}: alt="${c.alt || 'likeness'}" | badge="${c.badge || 'face'}" | aria="${c.ariaLabel || 'n/a'}"`);
@@ -3124,6 +3431,9 @@ export class GoogleFxFlowTool extends BaseTool {
                 const sbOk = !spec.requireStoryboard || (bar.imageCount >= requiredImageCount && bar.uniqueImageSrcCount >= requiredImageCount);
                 console.log(`       ${lastFrameOk ? '✅' : '❌'} Previous Scene Reference Image : ${lastFrameOk ? 'ATTACHED' : 'MISSING'}`);
                 console.log(`       ${sbOk ? '✅' : '❌'} Master Storyboard Image        : ${sbOk ? 'ATTACHED' : 'MISSING'}`);
+                if (spec.requireLastVideo) {
+                    console.log(`       ${evalRes.videoOk ? '✅' : '❌'} Last Generated Video           : ${evalRes.videoOk ? 'ATTACHED' : 'MISSING'}`);
+                }
             } else {
                 const sbOk = !spec.requireStoryboard || bar.imageCount >= 1;
                 console.log(`       ${sbOk ? '✅' : '❌'} Master Storyboard Image        : ${sbOk ? 'ATTACHED' : 'MISSING'}`);
@@ -3132,14 +3442,15 @@ export class GoogleFxFlowTool extends BaseTool {
 
             if (evalRes.passed) {
                 console.log(`✅ [${stageLabel} CHECK PASSED | ${passTag}] All ${requiredTotalChips} required "Add to prompt" attachments confirmed (${bar.totalCount} chips) — safe to submit!`);
-                logger.info(`[GoogleFX] [${stageLabel}] Scene ${spec.sceneNumber}/${spec.totalScenes} PASSED attachment check: images=${bar.imageCount}/${requiredImageCount} (unique=${bar.uniqueImageSrcCount}), avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount}`);
+                logger.info(`[GoogleFX] [${stageLabel}] Scene ${spec.sceneNumber}/${spec.totalScenes} PASSED attachment check: images=${bar.imageCount}/${requiredImageCount} (unique=${bar.uniqueImageSrcCount}), videos=${bar.videoCount}/${requiredVideoCount}, avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount}`);
             } else {
-                console.warn(`❌ [${stageLabel} CHECK FAILED | ${passTag}] Missing required attachment(s): ${evalRes.missing.join(', ')} (images=${bar.imageCount}/${requiredImageCount}, unique=${bar.uniqueImageSrcCount}, avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount})`);
+                console.warn(`❌ [${stageLabel} CHECK FAILED | ${passTag}] Missing required attachment(s): ${evalRes.missing.join(', ')} (images=${bar.imageCount}/${requiredImageCount}, unique=${bar.uniqueImageSrcCount}, videos=${bar.videoCount}/${requiredVideoCount}, avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount})`);
                 logger.warn(`[GoogleFX] [${stageLabel}] Scene ${spec.sceneNumber}/${spec.totalScenes} FAILED attachment check: missing=[${evalRes.missing.join(', ')}]`);
             }
             console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
         };
 
+        await this._enableAgentMode(page);
         await this._clickExpandButton(page);
         await page.waitForTimeout(400);
 
@@ -3158,8 +3469,10 @@ export class GoogleFxFlowTool extends BaseTool {
                 console.warn(`      🛠️ [${stageLabel} AUTO-HEAL ${healAttempt}/${maxHealAttempts}] Re-attaching missing required items: ${evalRes.missing.join(', ')}...`);
                 try {
                     const needResetImages = !evalRes.imagesOk && (bar.imageCount > 0 || isNextScene);
+                    const needResetVideos = bar.videoCount > 1;
                     await this._ensureRequiredPromptAttachments(page, spec, {
                         clearImagesFirst: needResetImages,
+                        clearVideosFirst: needResetVideos,
                         stageLabel: `${stageLabel}-HEAL-${healAttempt}`,
                     });
                 } catch (healErr) {
@@ -3180,7 +3493,7 @@ export class GoogleFxFlowTool extends BaseTool {
         printVerificationReport(bar, evalRes, `Scene ${spec.sceneNumber}/${spec.totalScenes} — BLOCKED`);
         throw new Error(
             `[GoogleFX] ❌ PRE-SUBMIT BLOCKED on Scene ${spec.sceneNumber}/${spec.totalScenes}: Required "Add to prompt" attachment(s) missing: ${evalRes.missing.join(', ')} ` +
-            `(images=${bar.imageCount}/${requiredImageCount}, uniqueImages=${bar.uniqueImageSrcCount}, avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount}/${requiredTotalChips}).`
+            `(images=${bar.imageCount}/${requiredImageCount}, uniqueImages=${bar.uniqueImageSrcCount}, videos=${bar.videoCount}/${requiredVideoCount}, avatar=${bar.avatarCount}/${requiredAvatarCount}, total=${bar.totalCount}/${requiredTotalChips}).`
         );
     }
 
@@ -4645,9 +4958,11 @@ export class GoogleFxFlowTool extends BaseTool {
                     try {
                         copyFileSync(resultData.downloadPath, persistentVideoPath);
                         resultData.localVideoPath = persistentVideoPath;
+                        lastGeneratedVideoPath = persistentVideoPath;
                         console.log(`      💾 [Local MP4] Preserved local video copy: ${persistentVideoPath}`);
                     } catch (copyErr) {
                         resultData.localVideoPath = resultData.downloadPath;
+                        lastGeneratedVideoPath = resultData.downloadPath;
                     }
 
                     // 2. Extract last frame from video using FFmpeg (0.2s before EOF to match backend consistency checker)
@@ -4697,6 +5012,7 @@ export class GoogleFxFlowTool extends BaseTool {
                         resultData.r2Key = r2Result.r2Key;
                         if (isVideoType) {
                             resultData.videoUrl = r2Result.r2Url;
+                            lastGeneratedVideoUrl = r2Result.r2Url;
                             resultData.imageUrl = null; // Strict isolation: Video job NEVER returns imageUrl
                         } else {
                             resultData.imageUrl = r2Result.r2Url;

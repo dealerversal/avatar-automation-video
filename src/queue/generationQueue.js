@@ -42,6 +42,7 @@ class GenerationQueue {
         const sceneNumber = currentJobData.sceneNumber || 1;
         const totalScenes = currentJobData.totalScenes || 1;
         const previousSceneLastFrameUrl = currentJobData.previousSceneLastFrameUrl || null;
+        const previousSceneVideoUrl = currentJobData.previousSceneVideoUrl || null;
         const isFirstScene = currentJobData.isFirstScene !== false && sceneNumber === 1;
         const sessionId = currentJobData.sessionId || null;
         const projectUrl = currentJobData.projectUrl || null;
@@ -73,7 +74,7 @@ class GenerationQueue {
 
             // Get automation tool
             const tool = registry.getTool('google_fx_flow');
-            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, isFirstScene, sessionId, projectUrl });
+            const result = await tool.execute({ itemId, prompt, fallbackFullPrompt, type, settings, mediaUrl, imageUrl: mediaUrl, storyboardUrl, avatarName: effectiveAvatarName, proxy, sceneNumber, totalScenes, previousSceneLastFrameUrl, previousSceneVideoUrl, isFirstScene, sessionId, projectUrl });
 
             const durationMs = Date.now() - startTime;
             const isVideoType = type === 'video' || type === 'avatar_video';
