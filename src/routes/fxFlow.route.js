@@ -205,7 +205,7 @@ router.post('/finalize-session', async (req, res) => {
 
     try {
         // Strict last-scene guard: NEVER close browser or restart on intermediate scenes!
-        const isFailureCleanup = reason === 'video_generation_failed';
+        const isFailureCleanup = reason === 'video_generation_failed' || reason === 'cancelled';
         const isIntermediateScene =
             !isFailureCleanup &&
             (isLastScene === false ||
@@ -255,6 +255,44 @@ router.post('/finalize-session', async (req, res) => {
         return res.status(500).json({
             success: false,
             error: err.message || 'Failed to finalize avatar session',
+            request_id: requestId,
+        });
+    }
+});
+
+/**
+ * POST /api/fx-flow/cancel
+ * Immediately stops an active/queued video generation job, closes the Playwright browser,
+ * prevents internal retries, and marks matching job(s) as 'cancelled' in MongoDB.
+ */
+router.post('/cancel', async (req, res) => {
+    const requestId = req.requestId;
+    const {
+        itemId = null,
+        sessionId = null,
+        stopActive = true,
+        reason = 'Cancelled by user',
+    } = req.body || {};
+
+    try {
+        console.log(`\n🛑 [FxFlowRoute] CANCEL GENERATION REQUEST RECEIVED (itemId=${itemId || 'any'}, sessionId=${sessionId || 'any'}, stopActive=${stopActive}, reason="${reason}")`);
+        const cancelResult = await generationQueue.cancelJobs({
+            itemId,
+            sessionId,
+            stopActive: stopActive !== false,
+            reason,
+        });
+
+        return res.json({
+            success: true,
+            ...cancelResult,
+            request_id: requestId,
+        });
+    } catch (err) {
+        logger.error(`[FxFlowRoute] [${requestId}] Cancel generation error:`, err);
+        return res.status(500).json({
+            success: false,
+            error: err.message || 'Failed to cancel avatar generation job',
             request_id: requestId,
         });
     }
@@ -342,7 +380,7 @@ router.get(['/status', '/status/:itemId'], async (req, res) => {
             request_id: requestId,
         };
 
-        if (job.status === 'failed' && job.error) {
+        if ((job.status === 'failed' || job.status === 'cancelled') && job.error) {
             responseObj.error = job.error;
         }
 

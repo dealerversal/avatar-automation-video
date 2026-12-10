@@ -29,6 +29,68 @@ let lastGeneratedVideoUrl = null;
 let lastUploadedStoryboardFilename = null;
 let lastUploadedStoryboardUrl = null;
 const diagnosedPages = new WeakSet();
+const cancelledItemIds = new Set();
+const cancelledSessionIds = new Set();
+let cancelAllEpoch = 0;
+
+export function createCancelledError(reason = 'Generation cancelled by user') {
+    const err = new Error(reason);
+    err.isCancelled = true;
+    err.code = 'JOB_CANCELLED';
+    return err;
+}
+
+export function isCancelledError(err) {
+    if (!err) return false;
+    return Boolean(err.isCancelled || err.code === 'JOB_CANCELLED');
+}
+
+export function markJobCancelled({ itemId = null, sessionId = null, stopAllActive = false } = {}) {
+    if (itemId) cancelledItemIds.add(String(itemId).trim());
+    if (sessionId) cancelledSessionIds.add(String(sessionId).trim());
+    if (stopAllActive) {
+        cancelAllEpoch += 1;
+        if (activeProjectSessionId) cancelledSessionIds.add(String(activeProjectSessionId).trim());
+    }
+    // Bound in-memory sets so long-running workers never leak memory
+    if (cancelledItemIds.size > 500) {
+        const first = cancelledItemIds.values().next().value;
+        cancelledItemIds.delete(first);
+    }
+    if (cancelledSessionIds.size > 500) {
+        const first = cancelledSessionIds.values().next().value;
+        cancelledSessionIds.delete(first);
+    }
+}
+
+export function isJobCancelled(itemId = null, sessionId = null, startedEpoch = null) {
+    if (startedEpoch !== null && cancelAllEpoch > startedEpoch) return true;
+    if (itemId && cancelledItemIds.has(String(itemId).trim())) return true;
+    if (sessionId && cancelledSessionIds.has(String(sessionId).trim())) return true;
+    return false;
+}
+
+export async function stopActiveFlowGenerationIfOpen() {
+    try {
+        if (sharedProjectPage && !sharedProjectPage.isClosed()) {
+            await Promise.race([
+                sharedProjectPage.evaluate(() => {
+                    const isVisible = el => el && el.offsetWidth > 0 && el.offsetHeight > 0;
+                    const stopBtn = Array.from(document.querySelectorAll('button')).find(b => {
+                        if (!isVisible(b)) return false;
+                        const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                        const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                        return txt === 'stop' || txt === 'cancel' || aria.includes('stop generation') || aria.includes('cancel generation');
+                    });
+                    if (stopBtn) stopBtn.click();
+                }),
+                new Promise((resolve) => setTimeout(resolve, 1500)),
+            ]);
+        }
+    } catch {
+        // best effort only — closeSharedContext() will terminate the browser immediately after
+    }
+}
 
 function normalizeProjectUrl(url) {
     if (!url || typeof url !== 'string') return null;
@@ -440,6 +502,11 @@ export class GoogleFxFlowTool extends BaseTool {
         const cleanFallbackFullPrompt = fallbackFullPrompt ? this._cleanPromptText(fallbackFullPrompt) : null;
         const effectiveMediaUrl = mediaUrl || imageUrl || null;
         const effectiveSessionId = sessionId ? String(sessionId).trim() : null;
+        const myCancelEpoch = cancelAllEpoch;
+        this._activeCancelCheck = () => isJobCancelled(itemId, effectiveSessionId, myCancelEpoch);
+        if (this._activeCancelCheck()) {
+            throw createCancelledError('Generation cancelled before execution started');
+        }
         const requestedProjectUrl = normalizeProjectUrl(projectUrl);
         const isDifferentSession = Boolean(effectiveSessionId && activeProjectSessionId && effectiveSessionId !== activeProjectSessionId);
         if (isDifferentSession) {
@@ -643,6 +710,9 @@ export class GoogleFxFlowTool extends BaseTool {
                             });
                             break;
                         } catch (attachErr) {
+                            if (isCancelledError(attachErr) || this._activeCancelCheck?.()) {
+                                throw createCancelledError('Generation cancelled by user');
+                            }
                             if (attachAttempt > MAX_REUSE_ATTACH_RETRIES) {
                                 throw attachErr;
                             }
@@ -686,6 +756,9 @@ export class GoogleFxFlowTool extends BaseTool {
                         if (effectiveSessionId) activeProjectSessionId = effectiveSessionId;
                     }
                 } catch (reuseErr) {
+                    if (isCancelledError(reuseErr) || this._activeCancelCheck?.()) {
+                        throw createCancelledError('Generation cancelled by user');
+                    }
                     if (!isTargetClosedError(reuseErr)) {
                         throw reuseErr;
                     }
@@ -912,6 +985,9 @@ export class GoogleFxFlowTool extends BaseTool {
                             break;
 
                         } catch (uploadErr) {
+                            if (isCancelledError(uploadErr) || this._activeCancelCheck?.()) {
+                                throw createCancelledError('Generation cancelled by user');
+                            }
                             const isLastAttempt = uploadAttempt > MAX_UPLOAD_RETRIES;
                             if (isLastAttempt) {
                                 console.error(`      ❌ Upload/avatar failed after ${MAX_UPLOAD_RETRIES} retries: ${uploadErr.message}`);
@@ -1002,6 +1078,9 @@ export class GoogleFxFlowTool extends BaseTool {
 
                     break; // SUCCESS! Break out of project attempt loop
                 } catch (projErr) {
+                    if (isCancelledError(projErr) || this._activeCancelCheck?.()) {
+                        throw createCancelledError('Generation cancelled by user');
+                    }
                     console.warn(`\n⚠️ [GoogleFX] Generation error in current project: ${projErr.message}`);
                     if (isTargetClosedError(projErr) && projectAttempt < MAX_PROJECT_ATTEMPTS) {
                         const preservedProjectUrl = targetProjectUrl || activeProjectUrl;
@@ -1031,6 +1110,10 @@ export class GoogleFxFlowTool extends BaseTool {
                     throw projErr;
                 }
             }
+            }
+
+            if (this._activeCancelCheck?.()) {
+                throw createCancelledError('Generation cancelled by user');
             }
 
             if (!result) {
@@ -1067,7 +1150,7 @@ export class GoogleFxFlowTool extends BaseTool {
                     const finalGenUrl = result.r2Url || primaryVideoUrl || primaryImageUrl || '';
 
                     await jobsCol.updateOne(
-                        { itemId },
+                        { itemId, status: { $ne: 'cancelled' } },
                         {
                             $set: {
                                 status: 'completed',
@@ -1109,17 +1192,25 @@ export class GoogleFxFlowTool extends BaseTool {
                 duration_ms: totalMs,
             };
         } catch (err) {
+            if (isCancelledError(err) || this._activeCancelCheck?.()) {
+                console.warn(`[GoogleFX] 🛑 Execution cancelled for job ${itemId || 'N/A'}`);
+                throw createCancelledError(err?.message || 'Generation cancelled by user');
+            }
             console.error(`[GoogleFX] ❌ Execution error: ${err.message}`);
             throw err;
         } finally {
+            const wasCancelled = Boolean(this._activeCancelCheck?.());
+            this._activeCancelCheck = null;
             this._currentSceneAttachmentSpec = null;
             generationStreamManager.clearActiveJob(itemId);
 
-            // NEVER close browser or discard sharedProjectPage / activeProjectUrl here — even after the last scene!
-            // Backend runs Vision Consistency QA AFTER this job returns; if QA fails, backend retries
-            // the scene and MUST reuse this exact Flow project (either open tab OR direct projectUrl re-open).
-            // Browser close & server restart happen ONLY when backend explicitly calls POST /api/fx-flow/finalize-session.
-            if (page && !page.isClosed() && page.url().includes('/project/')) {
+            if (wasCancelled) {
+                await closeSharedContext();
+            } else if (page && !page.isClosed() && page.url().includes('/project/')) {
+                // NEVER close browser or discard sharedProjectPage / activeProjectUrl here — even after the last scene!
+                // Backend runs Vision Consistency QA AFTER this job returns; if QA fails, backend retries
+                // the scene and MUST reuse this exact Flow project (either open tab OR direct projectUrl re-open).
+                // Browser close & server restart happen ONLY when backend explicitly calls POST /api/fx-flow/finalize-session.
                 sharedProjectPage = page;
                 const baseUrl = normalizeProjectUrl(page.url());
                 if (baseUrl) activeProjectUrl = baseUrl;
@@ -3874,6 +3965,10 @@ export class GoogleFxFlowTool extends BaseTool {
         await this._applyResultFilter(page);
 
         while (Date.now() - lastActivityTime < maxStaleMs) {
+            if (this._activeCancelCheck?.()) {
+                console.warn(`      🛑 [GoogleFX] Job ${itemId || 'active'} cancelled during generation polling — aborting immediately.`);
+                throw createCancelledError('Generation cancelled by user');
+            }
             pollCount++;
             const elapsedSec = Math.round((Date.now() - startTime) / 1000);
 

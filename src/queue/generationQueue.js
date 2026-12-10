@@ -3,13 +3,111 @@ import { getJobsCollection } from '../db.js';
 import { registry } from '../mcp/registry.js';
 import { logger } from '../utils/logger.js';
 import { triggerServerRestart, cancelScheduledRestart } from '../utils/restart.js';
-import { closeSharedContext } from '../tools/googleFxFlow.js';
+import {
+    closeSharedContext,
+    markJobCancelled,
+    isJobCancelled,
+    isCancelledError,
+    stopActiveFlowGenerationIfOpen,
+} from '../tools/googleFxFlow.js';
 
 
 class GenerationQueue {
     constructor() {
         this.queue = [];
         this.isProcessing = false;
+        this.currentJob = null;
+    }
+
+    /**
+     * Immediately cancels queued and/or actively running generation jobs,
+     * updates MongoDB status to 'cancelled', and closes the active Playwright browser.
+     */
+    async cancelJobs({ itemId = null, sessionId = null, stopActive = true, reason = 'Cancelled by user' } = {}) {
+        const cleanItemId = itemId ? String(itemId).trim() : null;
+        const cleanSessionId = sessionId ? String(sessionId).trim() : null;
+        const cancelReason = String(reason || 'Cancelled by user').trim();
+
+        const matchesJob = (j) => {
+            if (!j) return false;
+            if (cleanItemId && j.itemId === cleanItemId) return true;
+            if (cleanSessionId && j.sessionId && String(j.sessionId).trim() === cleanSessionId) return true;
+            if (!cleanItemId && !cleanSessionId && stopActive) return true;
+            return false;
+        };
+
+        const activeMatches = Boolean(
+            this.currentJob && (matchesJob(this.currentJob) || (stopActive && (!cleanItemId || this.currentJob.itemId === cleanItemId)))
+        );
+
+        // 1. Mark cancelled in-memory so googleFxFlow & processNext abort immediately without retrying
+        markJobCancelled({
+            itemId: cleanItemId || this.currentJob?.itemId || null,
+            sessionId: cleanSessionId || this.currentJob?.sessionId || null,
+            stopAllActive: Boolean(stopActive && (activeMatches || (!cleanItemId && !cleanSessionId))),
+        });
+
+        // 2. Remove any matching jobs waiting in queue
+        const removedItemIds = [];
+        this.queue = this.queue.filter((j) => {
+            if (matchesJob(j)) {
+                removedItemIds.push(j.itemId);
+                return false;
+            }
+            return true;
+        });
+
+        // 3. Update MongoDB jobs collection to status: 'cancelled'
+        const now = new Date();
+        let dbModifiedCount = 0;
+        try {
+            const jobsCol = getJobsCollection();
+            const orClauses = [];
+            if (cleanItemId) orClauses.push({ itemId: cleanItemId });
+            if (cleanSessionId) orClauses.push({ sessionId: cleanSessionId });
+            if (removedItemIds.length > 0) orClauses.push({ itemId: { $in: removedItemIds } });
+            if (activeMatches && this.currentJob?.itemId) orClauses.push({ itemId: this.currentJob.itemId });
+
+            const filter = orClauses.length > 0
+                ? { $or: orClauses, status: { $in: ['pending', 'processing', 'retrying'] } }
+                : (stopActive ? { status: { $in: ['pending', 'processing', 'retrying'] } } : null);
+
+            if (filter) {
+                const res = await jobsCol.updateMany(
+                    filter,
+                    {
+                        $set: {
+                            status: 'cancelled',
+                            progressStatus: cancelReason,
+                            error: cancelReason,
+                            cancelledAt: now,
+                            updatedAt: now,
+                        },
+                    }
+                );
+                dbModifiedCount = res.modifiedCount || 0;
+            }
+        } catch (dbErr) {
+            logger.warn(`[Queue] Failed updating cancelled job status in DB: ${dbErr.message}`);
+        }
+
+        // 4. Stop active Flow generation & close Playwright browser immediately
+        let stoppedActive = false;
+        if (stopActive || activeMatches) {
+            stoppedActive = Boolean(this.isProcessing || activeMatches);
+            await stopActiveFlowGenerationIfOpen();
+            await closeSharedContext();
+        }
+
+        logger.info(`[Queue] Cancelled generation job(s): itemId=${cleanItemId || 'any'}, sessionId=${cleanSessionId || 'any'}, removedFromQueue=${removedItemIds.length}, dbModified=${dbModifiedCount}, stoppedActive=${stoppedActive}`);
+        return {
+            cancelled: true,
+            itemId: cleanItemId || this.currentJob?.itemId || null,
+            sessionId: cleanSessionId || this.currentJob?.sessionId || null,
+            removedFromQueue: removedItemIds.length,
+            dbModifiedCount,
+            stoppedActive,
+        };
     }
 
     /**
@@ -33,6 +131,7 @@ class GenerationQueue {
 
         this.isProcessing = true;
         const currentJobData = this.queue.shift();
+        this.currentJob = currentJobData;
         const { itemId, type, prompt, settings, avatarName } = currentJobData;
         const effectiveAvatarName = (avatarName && String(avatarName).trim()) || 'me';
         const mediaUrl = currentJobData.mediaUrl || currentJobData.imageUrl || null;
@@ -64,10 +163,23 @@ class GenerationQueue {
         const startTime = Date.now();
 
         try {
-            // Update MongoDB status to processing
+            // Update MongoDB status to processing (unless already cancelled)
             const jobsCol = getJobsCollection();
+            if (isJobCancelled(itemId, sessionId)) {
+                console.warn(`🛑 [Queue Worker] Job ${itemId} was already cancelled before start — skipping.`);
+                await jobsCol.updateOne(
+                    { itemId, status: { $nin: ['completed', 'failed'] } },
+                    { $set: { status: 'cancelled', error: 'Cancelled by user', cancelledAt: new Date(), updatedAt: new Date() } }
+                );
+                return;
+            }
+            const existingDoc = await jobsCol.findOne({ itemId }, { projection: { status: 1 } });
+            if (existingDoc?.status === 'cancelled') {
+                console.warn(`🛑 [Queue Worker] Job ${itemId} is marked cancelled in DB — skipping.`);
+                return;
+            }
             await jobsCol.updateOne(
-                { itemId },
+                { itemId, status: { $ne: 'cancelled' } },
                 { $set: { status: 'processing', updatedAt: new Date() } }
             );
             logger.info(`[Queue] Job ${itemId} status set to processing.`);
@@ -91,9 +203,19 @@ class GenerationQueue {
                 throw new Error(`[Queue Worker] Video generation job ${itemId} finished without a valid video asset (only video assets can complete video jobs).`);
             }
 
+            if (isJobCancelled(itemId, sessionId)) {
+                console.warn(`🛑 [Queue Worker] Job ${itemId} was cancelled during execution — preserving cancelled status.`);
+                await jobsCol.updateOne(
+                    { itemId, status: { $ne: 'completed' } },
+                    { $set: { status: 'cancelled', error: 'Cancelled by user', updatedAt: new Date() } }
+                );
+                await closeSharedContext();
+                return;
+            }
+
             // Update DB with completed result & R2 cloud storage URLs
             await jobsCol.updateOne(
-                { itemId },
+                { itemId, status: { $ne: 'cancelled' } },
                 {
                     $set: {
                         status: 'completed',
@@ -148,6 +270,27 @@ class GenerationQueue {
             const currentRetryCount = currentJobData.retryCount || 0;
             const maxRetries = 2;
             const jobsCol = getJobsCollection();
+
+            // ── CANCELLED GUARD: Never retry or overwrite status with 'failed'/'retrying' ──
+            if (isCancelledError(err) || isJobCancelled(itemId, sessionId)) {
+                logger.info(`[Queue Worker] Job ${itemId} cancelled — stopping without retry.`);
+                console.warn(`\n🛑 [Queue Worker] Job ${itemId} CANCELLED (${err?.message || 'Cancelled by user'}) — no retry will be scheduled.\n`);
+                await jobsCol.updateOne(
+                    { itemId, status: { $ne: 'completed' } },
+                    {
+                        $set: {
+                            status: 'cancelled',
+                            progressStatus: err?.message || 'Cancelled by user',
+                            error: err?.message || 'Cancelled by user',
+                            durationMs,
+                            cancelledAt: new Date(),
+                            updatedAt: new Date(),
+                        },
+                    }
+                );
+                await closeSharedContext();
+                return;
+            }
 
             if (currentRetryCount < maxRetries) {
                 const nextRetryCount = currentRetryCount + 1;
@@ -239,6 +382,7 @@ class GenerationQueue {
                 );
             }
         } finally {
+            this.currentJob = null;
             this.isProcessing = false;
             // Process remaining jobs in queue if any remain before restart executes
             if (this.queue.length > 0) {
